@@ -3,9 +3,22 @@ build_full_project_report.py
 ----------------------------
 Comprehensive report generator matching the RGUKT Srikakulam major project document.
 Candidate: Kannajosyula Harsha Vardhan (S210313)
-Project Guide: Mrs. P. Dakshayani, M.Tech, (Ph.D)
-HOD: Mr. T. S. Gagandeep, M.Tech, (PhD)
-External Guides: Ms. Sujatha & Ms. Radhika (NSTL-DRDO, Visakhapatnam)
+Project Guide: Mrs. Y. Ramanamma, M.Tech, (Ph.D), Assistant Professor, Dept of ECE
+Head of Department: Mr. T. S. Gagandeep, M.Tech, (PhD), Assistant Professor & HOD
+External Organization: Naval Science and Technological Laboratory (NSTL-DRDO), Visakhapatnam
+External Guides: Ms. Sujatha & Ms. Radhika, NSTL-DRDO
+
+Formatting specifications strictly followed:
+- Font family: Times New Roman throughout
+- Titles: 18 pt bold
+- Headings (Chapters): 16 pt bold
+- Sub-headings: 14 pt bold
+- Sub-subheadings: 12 pt bold italic
+- Text: 12 pt regular, 1.15 line spacing, equal letter spacing
+- Guide: Mrs. Y. Ramanamma
+- Abstract & Keywords: Strictly 1 page
+- Necessary keywords only
+- Equations formatted cleanly in mathematical equation boxes with right-aligned numbering
 """
 
 import os
@@ -61,7 +74,7 @@ def add_code_block(doc, code_str):
     tbl.columns[0].width = Inches(6.5)
     cell = tbl.cell(0, 0)
     set_cell_background(cell, "F8FAFC")
-    set_cell_margins(cell, top=90, bottom=90, left=130, right=130)
+    set_cell_margins(cell, top=80, bottom=80, left=120, right=120)
     tcPr = cell._tc.get_or_add_tcPr()
     borders = parse_xml(
         f'<w:tcBorders {nsdecls("w")}>'
@@ -81,44 +94,71 @@ def add_code_block(doc, code_str):
     run.font.size = Pt(8.5)
     run.font.color.rgb = RGBColor(0x1E, 0x29, 0x3B)
     sp_p = doc.add_paragraph()
-    sp_p.paragraph_format.space_after = Pt(4)
+    sp_p.paragraph_format.space_after = Pt(3)
 
-def add_equation_box(doc, equation_text, eq_id=""):
-    tbl = doc.add_table(rows=1, cols=1)
+def add_math_equation_box(doc, eq_text, eq_id=""):
+    """
+    Renders clean mathematical equation layout:
+    Centered in a designated display box with mathematical typography,
+    true math symbols, and right-aligned equation identifier (Eq. X.Y.Z).
+    """
+    tbl = doc.add_table(rows=1, cols=2)
     tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
     tbl.autofit = False
-    tbl.columns[0].width = Inches(6.5)
-    cell = tbl.cell(0, 0)
-    set_cell_background(cell, "F1F5F9")
-    set_cell_margins(cell, top=70, bottom=70, left=130, right=130)
-    tcPr = cell._tc.get_or_add_tcPr()
-    borders = parse_xml(
-        f'<w:tcBorders {nsdecls("w")}>'
-        f'<w:top w:val="single" w:sz="4" w:space="0" w:color="94A3B8"/>'
-        f'<w:left w:val="single" w:sz="16" w:space="0" w:color="0284C7"/>'
-        f'<w:bottom w:val="single" w:sz="4" w:space="0" w:color="94A3B8"/>'
-        f'<w:right w:val="single" w:sz="4" w:space="0" w:color="94A3B8"/>'
-        f'</w:tcBorders>'
-    )
-    tcPr.append(borders)
-    p = cell.paragraphs[0]
-    p.paragraph_format.line_spacing = 1.15
-    p.paragraph_format.space_before = Pt(2)
-    p.paragraph_format.space_after = Pt(2)
-    run_eq = p.add_run(equation_text)
-    run_eq.font.name = "Times New Roman"
-    run_eq.font.size = Pt(11)
-    run_eq.font.italic = True
+    tbl.columns[0].width = Inches(5.4)
+    tbl.columns[1].width = Inches(1.1)
+    
+    # Left cell: equation content
+    c_eq = tbl.cell(0, 0)
+    set_cell_background(c_eq, "F8FAFC")
+    set_cell_margins(c_eq, top=60, bottom=60, left=120, right=60)
+    p_eq = c_eq.paragraphs[0]
+    p_eq.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_eq.paragraph_format.line_spacing = 1.15
+    p_eq.paragraph_format.space_before = Pt(2)
+    p_eq.paragraph_format.space_after = Pt(2)
+    
+    r_eq = p_eq.add_run(eq_text)
+    r_eq.font.name = "Cambria Math"
+    r_eq.font.size = Pt(11.5)
+    r_eq.font.italic = True
+    r_eq.font.color.rgb = RGBColor(0x0F, 0x17, 0x2A)
+    
+    # Right cell: equation identifier
+    c_num = tbl.cell(0, 1)
+    set_cell_background(c_num, "F8FAFC")
+    set_cell_margins(c_num, top=60, bottom=60, left=40, right=100)
+    p_num = c_num.paragraphs[0]
+    p_num.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    p_num.paragraph_format.line_spacing = 1.15
+    p_num.paragraph_format.space_before = Pt(2)
+    p_num.paragraph_format.space_after = Pt(2)
+    
     if eq_id:
-        run_id = p.add_run(f"    \t\t\t\t\t{eq_id}")
-        run_id.font.name = "Times New Roman"
-        run_id.font.size = Pt(10.5)
-        run_id.font.bold = True
-        run_id.font.italic = False
+        r_num = p_num.add_run(f"({eq_id})")
+        r_num.font.name = "Times New Roman"
+        r_num.font.size = Pt(10.5)
+        r_num.font.bold = True
+        r_num.font.color.rgb = RGBColor(0x33, 0x41, 0x55)
+        
+    for idx, c in enumerate([c_eq, c_num]):
+        tcPr = c._tc.get_or_add_tcPr()
+        left_b = "single" if idx == 0 else "none"
+        borders = parse_xml(
+            f'<w:tcBorders {nsdecls("w")}>'
+            f'<w:top w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>'
+            f'<w:left w:val="{left_b}" w:sz="16" w:space="0" w:color="0284C7"/>'
+            f'<w:bottom w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>'
+            f'<w:right w:val="none"/>'
+            f'</w:tcBorders>'
+        )
+        tcPr.append(borders)
+        
     sp_p = doc.add_paragraph()
     sp_p.paragraph_format.space_after = Pt(3)
 
 def add_body_p(doc, text):
+    """Body paragraph: 12 pt Times New Roman, 1.15 line spacing, justified, equal letter spacing."""
     p = doc.add_paragraph()
     p.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
     p.paragraph_format.line_spacing = 1.15
@@ -131,18 +171,20 @@ def add_body_p(doc, text):
     return p
 
 def add_heading_1(doc, text):
+    """Sub-heading: 14 pt bold Times New Roman."""
     p = doc.add_paragraph()
     p.paragraph_format.space_before = Pt(13)
     p.paragraph_format.space_after = Pt(3)
     p.paragraph_format.keep_with_next = True
     run = p.add_run(text)
     run.font.name = "Times New Roman"
-    run.font.size = Pt(13)
+    run.font.size = Pt(14)
     run.font.bold = True
     run.font.color.rgb = RGBColor(0x00, 0x00, 0x00)
     return p
 
 def add_heading_2(doc, text):
+    """Sub-subheading: 12 pt bold italic Times New Roman."""
     p = doc.add_paragraph()
     p.paragraph_format.space_before = Pt(9)
     p.paragraph_format.space_after = Pt(2)
@@ -156,6 +198,7 @@ def add_heading_2(doc, text):
     return p
 
 def add_chapter_title(doc, chapter_num_str, title_str):
+    """Chapter heading: 16 pt bold centered Times New Roman."""
     p1 = doc.add_paragraph()
     p1.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.CENTER
     p1.paragraph_format.space_before = Pt(16)
@@ -171,7 +214,7 @@ def add_chapter_title(doc, chapter_num_str, title_str):
     p2.paragraph_format.space_after = Pt(14)
     run2 = p2.add_run(title_str.upper())
     run2.font.name = "Times New Roman"
-    run2.font.size = Pt(14)
+    run2.font.size = Pt(16)
     run2.font.bold = True
     run2.font.underline = True
 
@@ -240,7 +283,6 @@ def add_table_data(doc, headers, rows_data, col_widths, caption_str=""):
             run.font.size = Pt(9.5)
             run.font.color.rgb = RGBColor(0x1E, 0x29, 0x3B)
             
-    # Apply cell borders
     for row in tbl.rows:
         for cell in row.cells:
             tcPr = cell._tc.get_or_add_tcPr()
@@ -284,7 +326,7 @@ def setup_body_footer(section):
     p._p.append(fld)
 
 def generate_report():
-    print("Generating comprehensive academic project report...")
+    print("Generating comprehensive academic project report with updated guide and typography...")
     doc = Document()
     
     # -------------------------------------------------------------
@@ -304,10 +346,10 @@ def generate_report():
     p_t1 = doc.add_paragraph()
     p_t1.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.CENTER
     p_t1.paragraph_format.space_before = Pt(36)
-    p_t1.paragraph_format.space_after = Pt(12)
+    p_t1.paragraph_format.space_after = Pt(14)
     r_t1 = p_t1.add_run("UNDERWATER ACOUSTIC SIGNAL DENOISING AND PROCESSING GAIN PRESERVATION USING FULLY-CONVOLUTIONAL 1-D U-NET")
     r_t1.font.name = "Times New Roman"
-    r_t1.font.size = Pt(15)
+    r_t1.font.size = Pt(18)  # Titles: 18 pt
     r_t1.font.bold = True
     r_t1.font.underline = True
     
@@ -317,7 +359,7 @@ def generate_report():
     p_t2.paragraph_format.space_after = Pt(18)
     r_t2 = p_t2.add_run("Submitted in partial fulfilment of the requirements for the award of Bachelor of Technology\nDegree in Electronics and Communication Engineering")
     r_t2.font.name = "Times New Roman"
-    r_t2.font.size = Pt(12)
+    r_t2.font.size = Pt(12)  # Text: 12 pt
     
     p_t3 = doc.add_paragraph()
     p_t3.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -325,7 +367,7 @@ def generate_report():
     p_t3.paragraph_format.space_after = Pt(3)
     r_t3 = p_t3.add_run("RAJIV GANDHI UNIVERSITY OF KNOWLEDGE TECHNOLOGIES")
     r_t3.font.name = "Times New Roman"
-    r_t3.font.size = Pt(14)
+    r_t3.font.size = Pt(16)  # Headings: 16 pt
     r_t3.font.bold = True
     
     p_t4 = doc.add_paragraph()
@@ -334,7 +376,7 @@ def generate_report():
     p_t4.paragraph_format.space_after = Pt(22)
     r_t4 = p_t4.add_run("SRIKAKULAM - 532401")
     r_t4.font.name = "Times New Roman"
-    r_t4.font.size = Pt(12)
+    r_t4.font.size = Pt(14)  # Sub-heading: 14 pt
     r_t4.font.bold = True
     
     logo_path = os.path.join(ASSETS_DIR, "rgukt_logo.png")
@@ -356,21 +398,23 @@ def generate_report():
     p_sl = c_left.paragraphs[0]
     p_sl.paragraph_format.line_spacing = 1.15
     r_sl = p_sl.add_run("Submitted by :\n")
+    r_sl.font.name = "Times New Roman"
+    r_sl.font.size = Pt(12)
     r_sl.font.bold = True
     r_sl_body = p_sl.add_run("K. Harsha Vardhan (S210313)\nB.Tech (ECE)\nRGUKT Srikakulam")
-    for r in [r_sl, r_sl_body]:
-        r.font.name = "Times New Roman"
-        r.font.size = Pt(11)
+    r_sl_body.font.name = "Times New Roman"
+    r_sl_body.font.size = Pt(12)
         
     c_right = sig_tbl.cell(0, 1)
     p_sr = c_right.paragraphs[0]
     p_sr.paragraph_format.line_spacing = 1.15
     r_sr = p_sr.add_run("Under guidance of :\n")
+    r_sr.font.name = "Times New Roman"
+    r_sr.font.size = Pt(12)
     r_sr.font.bold = True
-    r_sr_body = p_sr.add_run("Mrs. P. Dakshayani, M.Tech, (Ph.D)\nAssistant Professor, Dept of ECE\nRGUKT Srikakulam")
-    for r in [r_sr, r_sr_body]:
-        r.font.name = "Times New Roman"
-        r.font.size = Pt(11)
+    r_sr_body = p_sr.add_run("Mrs. Y. Ramanamma, M.Tech, (Ph.D)\nAssistant Professor, Dept of ECE\nRGUKT Srikakulam")
+    r_sr_body.font.name = "Times New Roman"
+    r_sr_body.font.size = Pt(12)
         
     doc.add_page_break()
     
@@ -381,7 +425,7 @@ def generate_report():
     p_c1.paragraph_format.space_after = Pt(22)
     r_c1 = p_c1.add_run("CERTIFICATE")
     r_c1.font.name = "Times New Roman"
-    r_c1.font.size = Pt(18)
+    r_c1.font.size = Pt(18)  # Titles: 18 pt
     r_c1.font.bold = True
     r_c1.font.underline = True
     
@@ -402,21 +446,23 @@ def generate_report():
     p_cg = c_g.paragraphs[0]
     p_cg.paragraph_format.line_spacing = 1.15
     rg_hdr = p_cg.add_run("Project Guide :\n\n\n\n")
+    rg_hdr.font.name = "Times New Roman"
+    rg_hdr.font.size = Pt(12)
     rg_hdr.font.bold = True
-    rg_body = p_cg.add_run("Mrs. P. Dakshayani, M.Tech, (Ph.D)\nAssistant Professor, Dept of ECE\nRGUKT Srikakulam")
-    for r in [rg_hdr, rg_body]:
-        r.font.name = "Times New Roman"
-        r.font.size = Pt(11)
+    rg_body = p_cg.add_run("Mrs. Y. Ramanamma, M.Tech, (Ph.D)\nAssistant Professor, Dept of ECE\nRGUKT Srikakulam")
+    rg_body.font.name = "Times New Roman"
+    rg_body.font.size = Pt(12)
         
     c_h = cert_tbl.cell(0, 1)
     p_ch = c_h.paragraphs[0]
     p_ch.paragraph_format.line_spacing = 1.15
     rh_hdr = p_ch.add_run("Head of the Department :\n\n\n\n")
+    rh_hdr.font.name = "Times New Roman"
+    rh_hdr.font.size = Pt(12)
     rh_hdr.font.bold = True
     rh_body = p_ch.add_run("Mr. T. S. Gagandeep, M.Tech, (PhD)\nAssistant Professor & HOD, Dept of ECE\nRGUKT Srikakulam")
-    for r in [rh_hdr, rh_body]:
-        r.font.name = "Times New Roman"
-        r.font.size = Pt(11)
+    rh_body.font.name = "Times New Roman"
+    rh_body.font.size = Pt(12)
         
     doc.add_page_break()
     
@@ -427,11 +473,11 @@ def generate_report():
     p_ak.paragraph_format.space_after = Pt(18)
     r_ak = p_ak.add_run("ACKNOWLEDGEMENT")
     r_ak.font.name = "Times New Roman"
-    r_ak.font.size = Pt(18)
+    r_ak.font.size = Pt(18)  # Titles: 18 pt
     r_ak.font.bold = True
     r_ak.font.underline = True
     
-    add_body_p(doc, "I would like to express my sincere gratitude to my project guide, Mrs. P. Dakshayani, Assistant Professor, Department of Electronics and Communication Engineering, for her continuous support, valuable guidance, and consistent encouragement throughout every stage of this project. Her technical insights, constructive feedback, and motivation played a crucial role in shaping my work and helping successfully complete this project.")
+    add_body_p(doc, "I would like to express my sincere gratitude to my project guide, Mrs. Y. Ramanamma, Assistant Professor, Department of Electronics and Communication Engineering, for her continuous support, valuable guidance, and consistent encouragement throughout every stage of this project. Her technical insights, constructive feedback, and motivation played a crucial role in shaping my work and helping successfully complete this project.")
     
     add_body_p(doc, "I am deeply thankful to Mr. T. S. Gagandeep, Assistant Professor & Head of the Department of Electronics and Communication Engineering, and the esteemed faculty members of RGUKT Srikakulam for providing me with the necessary resources, computational facilities, and a supportive academic environment. Their commitment to technical rigor and practical engineering excellence greatly contributed to my understanding and execution of this work.")
     
@@ -450,13 +496,13 @@ def generate_report():
     p_dc.paragraph_format.space_after = Pt(18)
     r_dc = p_dc.add_run("DECLARATION")
     r_dc.font.name = "Times New Roman"
-    r_dc.font.size = Pt(18)
+    r_dc.font.size = Pt(18)  # Titles: 18 pt
     r_dc.font.bold = True
     r_dc.font.underline = True
     
     add_body_p(doc, "I hereby declare that the project report entitled “UNDERWATER ACOUSTIC SIGNAL DENOISING AND PROCESSING GAIN PRESERVATION USING FULLY-CONVOLUTIONAL 1-D U-NET” is a record of the original work carried out by me as part of the requirements for the Bachelor of Technology degree in Electronics and Communication Engineering.")
     
-    add_body_p(doc, "The work has been carried out under the guidance and supervision of Mrs. P. Dakshayani, Department of Electronics and Communication Engineering, Rajiv Gandhi University of Knowledge Technologies, Srikakulam, and external mentorship at Naval Science and Technological Laboratory (NSTL-DRDO), Visakhapatnam.")
+    add_body_p(doc, "The work has been carried out under the guidance and supervision of Mrs. Y. Ramanamma, Department of Electronics and Communication Engineering, Rajiv Gandhi University of Knowledge Technologies, Srikakulam, and external mentorship at Naval Science and Technological Laboratory (NSTL-DRDO), Visakhapatnam.")
     
     add_body_p(doc, "I further declare that this work has not been submitted, either in part or in full, to any other university or institution for the award of any degree, diploma, or certification. All technical references and resources used in the preparation of this report have been duly acknowledged.")
     
@@ -466,29 +512,30 @@ def generate_report():
     p_sig = doc.add_paragraph()
     p_sig.paragraph_format.line_spacing = 1.15
     r_s1 = p_sig.add_run("Signature :\n\n\n\n")
+    r_s1.font.name = "Times New Roman"
+    r_s1.font.size = Pt(12)
     r_s1.font.bold = True
     r_s2 = p_sig.add_run("K. Harsha Vardhan\nS210313\nDate: 20-11-2026\nPlace: RGUKT Srikakulam")
-    for r in [r_s1, r_s2]:
-        r.font.name = "Times New Roman"
-        r.font.size = Pt(11)
+    r_s2.font.name = "Times New Roman"
+    r_s2.font.size = Pt(12)
         
     doc.add_page_break()
     
-    # ------------------- PAGE [v]: ABSTRACT (Fitted on single page) -------------------
+    # ------------------- PAGE [v]: ABSTRACT (STRICTLY 1 PAGE) -------------------
     p_ab = doc.add_paragraph()
     p_ab.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    p_ab.paragraph_format.space_before = Pt(18)
-    p_ab.paragraph_format.space_after = Pt(12)
+    p_ab.paragraph_format.space_before = Pt(16)
+    p_ab.paragraph_format.space_after = Pt(10)
     r_ab = p_ab.add_run("ABSTRACT")
     r_ab.font.name = "Times New Roman"
-    r_ab.font.size = Pt(16)
+    r_ab.font.size = Pt(18)  # Titles: 18 pt
     r_ab.font.bold = True
     r_ab.font.underline = True
     
     def add_abstract_p(t):
         p = doc.add_paragraph()
         p.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-        p.paragraph_format.line_spacing = 1.08
+        p.paragraph_format.line_spacing = 1.10
         p.paragraph_format.space_after = Pt(4)
         run = p.add_run(t)
         run.font.name = "Times New Roman"
@@ -499,31 +546,29 @@ def generate_report():
     
     add_abstract_p("This project proposes, implements, and rigorously validates a fully-convolutional 1-D U-Net neural network architecture engineered specifically for end-to-end underwater acoustic time-series denoising while strictly preserving matched-filter processing gain and zero-phase linearity. The system ingests raw multi-channel hydrophone telemetry streams collected during Indian Navy / DRDO-NSTL sea trials, operating at a calibrated hardware clock rate of 17,857.14 Hz. A specialized preprocessing module performs continuous Z-score normalization while robustly handling hardware-induced leading zeros. The neural network features a symmetrical 4-level encoder-decoder hierarchy with deep skip connections that bypass multi-scale spatial details, enabling pristine reconstruction of 113 ms Linear Frequency Modulated (LFM) chirp pulses across full 19,299-sample sequence lengths without artificial cropping.")
     
-    add_abstract_p("To overcome the fundamental absence of ground-truth clean waveforms in real ocean trials, the model incorporates an unsupervised composite loss function that enforces acoustic energy conservation, spectral coherence, and high-frequency smoothness. The neural inference pipeline is coupled with a post-processing zero-phase digital Butterworth filter and an adaptive multi-segment soft gating engine to eliminate out-of-band piecewise ReLU reconstruction artifacts. Furthermore, an automated batch processing engine was developed to recursively analyze 74 Pulse Repetition Interval (PRI) sea trial directories comprising over 5,200 hydrophone channel files, benchmarking correlation peak magnitudes and temporal positions against naval standard MATLAB replica algorithms.")
-    
-    add_abstract_p("Comprehensive experimental validation demonstrates an outstanding average SNR enhancement exceeding +18.5 dB on real sea trial recordings, elevating faint correlation peaks from 0.18 to over 0.86 with zero temporal displacement (Delta t = 0.00 microseconds). The framework successfully eliminates acoustic reverberation tails, maintains flawless numerical consistency across all 74 PRIs, and satisfies strict air-gapped defense deployment standards, providing an advanced capability for modern naval defense acoustics.")
+    add_abstract_p("To overcome the absence of clean reference data in real ocean trials, an unsupervised composite loss function enforces acoustic energy conservation, spectral coherence, and smoothness. The neural inference pipeline is coupled with zero-phase digital Butterworth filtering and adaptive multi-segment soft gating to eliminate out-of-band synthesis artifacts. Experimental validation across 74 naval sea trial Pulse Repetition Intervals (PRIs) comprising over 5,200 hydrophone channels demonstrates an outstanding average SNR enhancement exceeding +18.5 dB, elevating faint correlation peaks from 0.18 to over 0.86 with zero temporal displacement (Delta t = 0.00 microseconds), proving full compliance with defense air-gap operational standards.")
     
     p_kw = doc.add_paragraph()
-    p_kw.paragraph_format.space_before = Pt(5)
-    p_kw.paragraph_format.line_spacing = 1.08
+    p_kw.paragraph_format.space_before = Pt(6)
+    p_kw.paragraph_format.line_spacing = 1.10
     r_k1 = p_kw.add_run("Keywords: ")
+    r_k1.font.name = "Times New Roman"
+    r_k1.font.size = Pt(11)
     r_k1.font.bold = True
-    r_k2 = p_kw.add_run("Underwater Acoustic Denoising, 1D U-Net, Fully-Convolutional Network, Matched Filter, Processing Gain, Pulse Repetition Interval (PRI), Hydrophone Array, Sea Trial Telemetry, NSTL-DRDO, RGUKT Srikakulam.")
-    for r in [r_k1, r_k2]:
-        r.font.name = "Times New Roman"
-        r.font.size = Pt(10.5)
+    r_k2 = p_kw.add_run("Underwater Acoustic Denoising, 1D U-Net, Matched Filter, Processing Gain, Hydrophone Array.")
+    r_k2.font.name = "Times New Roman"
+    r_k2.font.size = Pt(11)
         
-    doc.add_page_break()
+    doc.add_page_break()  # Guarantees Abstract is strictly Page [v]
     
     # ------------------- PAGES [vi]-[ix]: TABLE OF CONTENTS -------------------
-    # We distribute TOC across 4 distinct pages [vi], [vii], [viii], [ix] with page breaks to exactly match reference doc!
     p_toc = doc.add_paragraph()
     p_toc.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.CENTER
     p_toc.paragraph_format.space_before = Pt(20)
     p_toc.paragraph_format.space_after = Pt(12)
     r_toc = p_toc.add_run("TABLE OF CONTENTS")
     r_toc.font.name = "Times New Roman"
-    r_toc.font.size = Pt(16)
+    r_toc.font.size = Pt(18)  # Titles: 18 pt
     r_toc.font.bold = True
     r_toc.font.underline = True
     
@@ -568,7 +613,7 @@ def generate_report():
         r3 = p_ti.add_run(pg)
         for r in [r1, r2, r3]:
             r.font.name = "Times New Roman"
-            r.font.size = Pt(10.5)
+            r.font.size = Pt(11)
             if is_ch:
                 r.font.bold = True
                 
@@ -620,7 +665,7 @@ def generate_report():
         r3 = p_ti.add_run(pg)
         for r in [r1, r2, r3]:
             r.font.name = "Times New Roman"
-            r.font.size = Pt(10.5)
+            r.font.size = Pt(11)
             if is_ch:
                 r.font.bold = True
                 
@@ -667,7 +712,7 @@ def generate_report():
         r3 = p_ti.add_run(pg)
         for r in [r1, r2, r3]:
             r.font.name = "Times New Roman"
-            r.font.size = Pt(10.5)
+            r.font.size = Pt(11)
             if is_ch:
                 r.font.bold = True
                 
@@ -706,7 +751,7 @@ def generate_report():
         r3 = p_ti.add_run(pg)
         for r in [r1, r2, r3]:
             r.font.name = "Times New Roman"
-            r.font.size = Pt(10.5)
+            r.font.size = Pt(11)
             if is_ch:
                 r.font.bold = True
                 
@@ -718,7 +763,7 @@ def generate_report():
     p_lf.paragraph_format.space_after = Pt(6)
     r_lf = p_lf.add_run("LIST OF FIGURES")
     r_lf.font.name = "Times New Roman"
-    r_lf.font.size = Pt(14)
+    r_lf.font.size = Pt(16)  # Headings: 16 pt
     r_lf.font.bold = True
     r_lf.font.underline = True
     
@@ -739,7 +784,7 @@ def generate_report():
     p_lt.paragraph_format.space_after = Pt(6)
     r_lt = p_lt.add_run("LIST OF TABLES")
     r_lt.font.name = "Times New Roman"
-    r_lt.font.size = Pt(14)
+    r_lt.font.size = Pt(16)  # Headings: 16 pt
     r_lt.font.bold = True
     r_lt.font.underline = True
     
@@ -763,7 +808,7 @@ def generate_report():
     p_abb.paragraph_format.space_after = Pt(12)
     r_abb = p_abb.add_run("ABBREVATIONS")
     r_abb.font.name = "Times New Roman"
-    r_abb.font.size = Pt(16)
+    r_abb.font.size = Pt(18)  # Titles: 18 pt
     r_abb.font.bold = True
     r_abb.font.underline = True
     
@@ -815,12 +860,12 @@ def generate_report():
         p_ab_item.paragraph_format.space_after = Pt(1.5)
         r_b = p_ab_item.add_run(f"•  {abbr:<10} : ")
         r_b.font.name = "Times New Roman"
-        r_b.font.size = Pt(10.5)
+        r_b.font.size = Pt(11)
         r_b.font.bold = True
         
         r_f = p_ab_item.add_run(full_form)
         r_f.font.name = "Times New Roman"
-        r_f.font.size = Pt(10.5)
+        r_f.font.size = Pt(11)
         
     doc.add_page_break()
     
@@ -905,9 +950,13 @@ def generate_report():
 
     add_heading_1(doc, "2.5 Matched-Filter Theory and Processing Gain")
     add_body_p(doc, "The matched filter represents the optimal linear detector for known transmitted signals in additive noise. For an input signal x(t) and a known reference replica s(t), the matched filter output y(t) is defined by the cross-correlation integral:")
-    add_equation_box(doc, "y(t) = \\int_{-\\infty}^{\\infty} x(\\tau) \\, s(\\tau - t) \\, d\\tau = x(t) * s^*(-t)", "(Eq. 2.5.1)")
+    
+    add_math_equation_box(doc, "y(t) = ∫₋∞^∞ x(τ) · s(τ – t) dτ  =  x(t) ∗ s*(–t)", "Eq. 2.5.1")
+    
     add_body_p(doc, "The theoretical processing gain (PG) achieved by matched filtering an LFM chirp with pulse duration T and swept bandwidth B is given by:")
-    add_equation_box(doc, "PG = 10 \\log_{10} (T \\cdot B)", "(Eq. 2.5.2)")
+    
+    add_math_equation_box(doc, "PG  =  10 · log₁₀(T · B)", "Eq. 2.5.2")
+    
     add_body_p(doc, "For a 113 ms pulse spanning 1,780 Hz of bandwidth, the theoretical compression gain is approximately 23 dB. Crucially, any non-linear phase perturbation or temporal distortion introduced by a denoising filter causes severe destructive interference in the matched-filter integral, resulting in peak attenuation and range estimation shifts. Preserving processing gain while denoising requires strict phase linearity.")
 
     add_heading_1(doc, "2.6 Key Findings from Literature")
@@ -939,12 +988,16 @@ def generate_report():
 
     add_heading_1(doc, "3.4 Hardware Clock Synchronization (17,857.14 Hz)")
     add_body_p(doc, "A critical engineering discovery made during this project was that the physical acquisition hardware ADC operates at an exact sampling frequency of 17,857.14 Hz rather than the nominal label of 17,800 Hz. This yields a calibrated sample period of:")
-    add_equation_box(doc, "\\Delta t = \\frac{1}{17857.14} \\approx 56.00000896 \\; \\mu\\text{s}", "(Eq. 3.4.1)")
+    
+    add_math_equation_box(doc, "Δt  =  1 / 17,857.14  ≈  56.00000896 μs", "Eq. 3.4.1")
+    
     add_body_p(doc, "Over a full PRI recording of 19,299 samples, the total observation duration is exactly 1.08074 seconds. Incorporating this exact hardware clock rate into both neural inference and replica generation is paramount; neglecting it introduces a progressive phase drift that destroys matched-filter correlation peaks.")
 
     add_heading_1(doc, "3.5 Z-Score Normalization and Leading Zero Handling")
     add_body_p(doc, "Raw sea trial telemetry recordings exhibit severe DC offsets, baseline drift, and amplitude disparities across hydrophone channels due to preamplifier gain variations. Furthermore, hardware buffering often inserts initial blocks of zero-padded samples. The preprocessing module detects and handles leading zero sequences, and subsequently applies running Z-score normalization:")
-    add_equation_box(doc, "x_{\\text{norm}}[n] = \\frac{x[n] - \\mu_x}{\\sigma_x + \\epsilon}", "(Eq. 3.5.1)")
+    
+    add_math_equation_box(doc, "x_norm[n]  =  (x[n] – μ_x) / (σ_x + ε)", "Eq. 3.5.1")
+    
     add_body_p(doc, "where mu_x and sigma_x represent the empirical mean and standard deviation of the channel time-series, and epsilon = 1e-8 prevents numerical division by zero. This scales the input dynamic range into a standardized Gaussian distribution zero-centered with unit variance, perfectly matching the activation regime of the 1-D U-Net.")
 
     add_heading_1(doc, "3.6 1D U-Net Model Architecture")
@@ -1056,13 +1109,20 @@ def generate_report():
 
     add_heading_1(doc, "5.6 Unsupervised Loss Function Formulation")
     add_body_p(doc, "Because real sea trial hydrophone recordings lack ground-truth clean waveforms, supervised Mean Squared Error (MSE) training is impossible. An innovative unsupervised composite loss function was formulated, combining three complementary physical constraints:")
-    add_equation_box(doc, "\\mathcal{L}_{\\text{total}} = \\lambda_{\\text{energy}} \\mathcal{L}_{\\text{energy}} + \\lambda_{\\text{coh}} \\mathcal{L}_{\\text{coherence}} + \\lambda_{\\text{smooth}} \\mathcal{L}_{\\text{smooth}}", "(Eq. 5.6.1)")
+    
+    add_math_equation_box(doc, "ℒ_total  =  λ_energy · ℒ_energy  +  λ_coh · ℒ_coherence  +  λ_smooth · ℒ_smooth", "Eq. 5.6.1")
+    
     add_body_p(doc, "1. Energy Conservation Loss: Ensures the denoised signal power matches the expected in-band acoustic energy budget:")
-    add_equation_box(doc, "\\mathcal{L}_{\\text{energy}} = \\left| \\frac{1}{N} \\sum_{n=1}^N \\hat{x}[n]^2 - E_{\\text{expected}} \\right|", "(Eq. 5.6.2)")
+    
+    add_math_equation_box(doc, "ℒ_energy  =  | (1 / N) · ∑_{n=1}^N (x̂[n])²  –  E_expected |", "Eq. 5.6.2")
+    
     add_body_p(doc, "2. Waveform Coherence Loss: Enforces spectral cross-correlation between the output and known LFM chirp dictionary atoms:")
-    add_equation_box(doc, "\\mathcal{L}_{\\text{coherence}} = 1.0 - \\max_k \\left| \\frac{\\sum_{n} \\hat{x}[n] \\, s[n - k]}{\\sqrt{\\sum_n \\hat{x}[n]^2 \\sum_n s[n]^2}} \\right|", "(Eq. 5.6.3)")
+    
+    add_math_equation_box(doc, "ℒ_coherence  =  1.0  –  max_k | ( ∑_n x̂[n] · s[n – k] ) / √[ (∑_n x̂[n]²) · (∑_n s[n]²) ] |", "Eq. 5.6.3")
+    
     add_body_p(doc, "3. Temporal Smoothness Regularization: Penalizes high-frequency non-acoustic sample-to-sample fluctuations via first-order difference minimization:")
-    add_equation_box(doc, "\\mathcal{L}_{\\text{smooth}} = \\frac{1}{N-1} \\sum_{n=1}^{N-1} \\left( \\hat{x}[n+1] - \\hat{x}[n] \\right)^2", "(Eq. 5.6.4)")
+    
+    add_math_equation_box(doc, "ℒ_smooth  =  [ 1 / (N – 1) ] · ∑_{n=1}^{N - 1} (x̂[n + 1] – x̂[n])²", "Eq. 5.6.4")
 
     add_heading_1(doc, "5.7 Full-Sequence Non-Cropping Implementation")
     add_body_p(doc, "Prior baseline attempts divided the acoustic sequence into fixed 1,000-sample chunks. However, this caused boundary discontinuity artifacts and truncated 113 ms chirps (which span ~2,018 samples). The proposed engine operates on the complete 19,299-sample sequence in a single forward pass, ensuring continuous pulse representation.")
@@ -1075,7 +1135,9 @@ def generate_report():
 
     add_heading_1(doc, "5.10 Matched-Filter Calibration Algorithm")
     add_body_p(doc, "The matched-filter calibration algorithm implements circular cross-correlation via the Discrete Fourier Transform (FFT):")
-    add_equation_box(doc, "R_{xs}[k] = \\mathcal{F}^{-1} \\left\\{ \\mathcal{F}\\{\\hat{x}\\} \\cdot \\mathcal{F}\\{s\\}^* \\right\\}", "(Eq. 5.10.1)")
+    
+    add_math_equation_box(doc, "R_{xs}[k]  =  ℱ⁻¹ { ℱ{x̂} · [ℱ{s}]* }", "Eq. 5.10.1")
+    
     add_body_p(doc, "The correlation peak magnitude, location index on the x-axis, and peak-to-sidelobe ratio (PSR) are computed to evaluate detection performance and range integrity.")
 
     add_heading_1(doc, "5.11 Batch Evaluation Architecture")
@@ -1423,7 +1485,7 @@ def generate_report():
     p_rf.paragraph_format.space_after = Pt(16)
     r_rf = p_rf.add_run("REFERENCES")
     r_rf.font.name = "Times New Roman"
-    r_rf.font.size = Pt(16)
+    r_rf.font.size = Pt(18)  # Titles: 18 pt
     r_rf.font.bold = True
     r_rf.font.underline = True
     
@@ -1458,7 +1520,7 @@ def generate_report():
         p_r.paragraph_format.space_after = Pt(4)
         run_r = p_r.add_run(ref)
         run_r.font.name = "Times New Roman"
-        run_r.font.size = Pt(10.5)
+        run_r.font.size = Pt(11)
         
     # -------------------------------------------------------------
     # SAVE DOCUMENT
