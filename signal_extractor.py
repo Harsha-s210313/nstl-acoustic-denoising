@@ -222,15 +222,24 @@ if __name__ == "__main__":
     start, end = detect_active_region(
         rms, noise_floor, THRESHOLD_FACTOR, PAD_SAMPLES, len(signal)
     )
-    # Check LFM replica correlation for low / negative SNR files
+    # Check LFM replica correlation across [28ms, 56ms, 113ms] with threshold 10^13
     try:
-        p_onset, p_pow, p_papr = detect_pulse_via_lfm_correlation(signal, fs=SAMPLE_RATE)
-        if p_papr >= 2.5 and (not (start <= p_onset <= end) or (start == 0 and end == len(signal))):
-            log.info("Negative/Low SNR condition detected: LFM replica correlation localized pulse onset at sample %d (PAPR=%.2f)", p_onset, p_papr)
+        from utils import detect_lfm_pulse_and_width
+        det = detect_lfm_pulse_and_width(signal, candidate_pws=[28e-3, 56e-3, 113e-3], threshold=1e13, fs=SAMPLE_RATE)
+        if det["has_signal"]:
+            best_pw = det["pulse_width"]
+            p_onset = det["peak_sample"]
+            p_pow = det["peak_power"]
+            p_papr = det["papr"]
+            log.info("Acoustic Signal Confirmed! Pulse Width: %.0f ms | Peak Power: %.3e (> 10^13) | PAPR: %.2f", best_pw * 1000.0, p_pow, p_papr)
+            p_len = int(round(best_pw * SAMPLE_RATE))
             start = max(0, p_onset - PAD_SAMPLES)
-            end = min(len(signal) - 1, p_onset + int(0.056 * SAMPLE_RATE) + PAD_SAMPLES)
+            end = min(len(signal) - 1, p_onset + p_len + PAD_SAMPLES)
+        else:
+            log.warning("No signal detected (Correlation peak %.3e <= 10^13). File contains pure noise. Extraction window not applied.", det["peak_power"])
+            start, end = 0, len(signal) - 1
     except Exception as e:
-        log.debug("LFM correlation fallback skipped: %s", e)
+        log.debug("LFM multi-replica detection skipped: %s", e)
     log.info("Detected active region    : samples %d – %d  (%.1f – %.1f ms)",
              start, end,
              start / SAMPLE_RATE * 1000,

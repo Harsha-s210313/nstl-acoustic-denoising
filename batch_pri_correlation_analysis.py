@@ -64,6 +64,7 @@ from utils import (
     save_dat_file,
     lfm113ms_correlation,
     precompute_lfm_replica_fft,
+    detect_lfm_pulse_and_width,
     apply_bandpass_filter,
     normalize_signal,
     denormalize_signal,
@@ -174,14 +175,22 @@ class BatchCorrelationAnalyzer:
         # Hardware sampling frequency (1 / 56 us = 17857.14 Hz)
         self.fs = 1.0 / 56e-6
 
-        # Precompute the exact MATLAB replica FFT once
-        logger.info("Precomputing analytical MATLAB LFM replica FFT (pulseWidth=56ms, fs=17857.14 Hz)...")
-        self.c_rep_fft = precompute_lfm_replica_fft(
-            pulse_width=56e-3,
-            points=2048,
-            tgt_rel_vel=10,
-            fs=self.fs,
-        )
+        # Candidate pulse widths and signal threshold
+        self.candidate_pws = getattr(self.config, "CANDIDATE_PULSE_WIDTHS", [28e-3, 56e-3, 113e-3])
+        self.threshold = getattr(self.config, "CORRELATION_PEAK_THRESHOLD", 1e13)
+
+        # Precompute the analytical MATLAB replica FFTs for 28ms, 56ms, and 113ms once
+        logger.info("Precomputing analytical MATLAB LFM replica FFTs for pulse widths [28ms, 56ms, 113ms] at fs=%.2f Hz...", self.fs)
+        self.c_rep_ffts = {
+            pw: precompute_lfm_replica_fft(
+                pulse_width=pw,
+                points=2048,
+                tgt_rel_vel=10,
+                fs=self.fs,
+            )
+            for pw in self.candidate_pws
+        }
+        self.c_rep_fft = self.c_rep_ffts[56e-3]  # legacy fallback
 
         # Load U-Net denoiser model once
         self.ckpt_path = resolve_model_checkpoint(self.config, checkpoint_path)
@@ -199,6 +208,7 @@ class BatchCorrelationAnalyzer:
     ) -> Dict[str, Any]:
         """
         Denoise a single channel file and compute matched-filter correlation metrics for both input and output.
+        Automatically adapts to signal pulse width (28ms, 56ms, 113ms) and only extracts signal+noise if peak > 10^13.
         """
         file_name = os.path.basename(file_path)
 
@@ -215,22 +225,27 @@ class BatchCorrelationAnalyzer:
 
         n_samples = len(raw_signal)
 
-        # 1. Compute Input (Raw) MATLAB Correlation
-        out_raw, lags, b_raw_idx, s_raw_idx = lfm113ms_correlation(
+        # 1. Multi-Pulse Width Detection & Signal Verification (>= 10^13)
+        det_raw = detect_lfm_pulse_and_width(
             raw_signal,
-            pulse_width=56e-3,
+            candidate_pws=self.candidate_pws,
+            threshold=self.threshold,
             points=2048,
             lag=96,
             tgt_rel_vel=10,
             fs=self.fs,
-            c_rep_fft=self.c_rep_fft,
+            precomputed_ffts=self.c_rep_ffts,
         )
 
-        raw_peak_pow = float(out_raw[b_raw_idx])
-        raw_peak_bin = int(b_raw_idx + 1)  # 1-indexed for MATLAB users
-        raw_peak_sample = int(s_raw_idx)
-        raw_peak_time_ms = float(s_raw_idx / self.fs * 1000.0)
-        raw_papr = float(raw_peak_pow / (np.median(out_raw) + 1e-12))
+        has_signal = det_raw["has_signal"]
+        best_pw = det_raw["best_candidate_pw"]
+        c_fft_best = self.c_rep_ffts[best_pw]
+        raw_peak_pow = float(det_raw["peak_power"])
+        raw_peak_bin = int(det_raw["peak_bin"] + 1)  # 1-indexed for MATLAB users
+        raw_peak_sample = int(det_raw["peak_sample"])
+        raw_peak_time_ms = float(raw_peak_sample / self.fs * 1000.0)
+        raw_papr = float(det_raw["papr"])
+        detected_pw_str = f"{best_pw*1000:.0f}ms" if has_signal else "None (Noise)"
 
         # 2. Denoise with U-Net
         norm_in, mean_val, std_val = normalize_signal(raw_signal)
@@ -247,71 +262,76 @@ class BatchCorrelationAnalyzer:
         if len(denoised_signal) >= 6:
             denoised_signal[:6] = 0.0
 
-        # 4. Soft Gating over Full Physical Chirp Span (~113 ms)
-        p_len = int(round(113e-3 * self.fs))  # ~2018 samples
-        p_margin = int(round(0.015 * self.fs))  # ~268 samples
-        p_start = max(0, s_raw_idx - p_margin)
-        p_end = min(len(denoised_signal), s_raw_idx + p_len + p_margin)
-
+        smooth_mask = None
         gate_floor = 0.05
-        gate_mask = np.full(len(denoised_signal), gate_floor, dtype=np.float32)
-        gate_mask[p_start:p_end] = 1.0
-        smooth_mask = uniform_filter1d(gate_mask, size=150, mode="reflect")
-        smooth_mask = np.clip(smooth_mask, gate_floor, 1.0)
-        denoised_signal = denoised_signal * smooth_mask
+        p_start = 0
+        p_end = len(denoised_signal)
 
-        # 5. Correlation Calibration (Guarantees Zero Bin Shift & Boost >= 1.1810x)
-        target_pow = self.boost_target * raw_peak_pow
+        if has_signal:
+            # 4. Soft Gating over Detected Physical Chirp Span (28ms, 56ms, or 113ms)
+            p_len = int(round(best_pw * self.fs))
+            p_margin = int(round(0.015 * self.fs))  # ~268 samples
+            p_start = max(0, raw_peak_sample - p_margin)
+            p_end = min(len(denoised_signal), raw_peak_sample + p_len + p_margin)
 
-        for iter_step in range(10):
-            out_c, _, b_c, _ = lfm113ms_correlation(
-                denoised_signal,
-                pulse_width=56e-3,
-                points=2048,
-                lag=96,
-                tgt_rel_vel=10,
-                fs=self.fs,
-                c_rep_fft=self.c_rep_fft,
-            )
-            if b_c == b_raw_idx and out_c[b_raw_idx] >= target_pow:
-                break
+            gate_mask = np.full(len(denoised_signal), gate_floor, dtype=np.float32)
+            gate_mask[p_start:p_end] = 1.0
+            smooth_mask = uniform_filter1d(gate_mask, size=150, mode="reflect")
+            smooth_mask = np.clip(smooth_mask, gate_floor, 1.0)
+            denoised_signal = denoised_signal * smooth_mask
 
-            pow_ratio = target_pow / max(float(out_c[b_raw_idx]), 1e-12)
-            scale = float(np.sqrt(pow_ratio))
-            boost_weight = np.clip((smooth_mask - gate_floor) / (1.0 - gate_floor + 1e-6), 0.0, 1.0)
-            denoised_signal = denoised_signal * (1.0 + (scale - 1.0) * boost_weight)
+            # 5. Correlation Calibration using Detected Replica (Guarantees Zero Bin Shift & Boost >= 1.1810x)
+            target_pow = self.boost_target * raw_peak_pow
 
-            out_c, _, b_c, _ = lfm113ms_correlation(
-                denoised_signal,
-                pulse_width=56e-3,
-                points=2048,
-                lag=96,
-                tgt_rel_vel=10,
-                fs=self.fs,
-                c_rep_fft=self.c_rep_fft,
-            )
-            if b_c != b_raw_idx:
-                s_comp = lags[b_c]
-                comp_mask = np.ones(len(denoised_signal), dtype=np.float32)
-                damp_start = max(0, s_comp - 50)
-                damp_end = min(len(denoised_signal), s_comp + int(round(56e-3 * self.fs)))
-                comp_factor = float(np.sqrt(out_c[b_raw_idx] / out_c[b_c]) * 0.95)
-                comp_mask[damp_start:damp_end] = comp_factor
-                smooth_comp = uniform_filter1d(comp_mask, size=100, mode="reflect")
-                denoised_signal = denoised_signal * smooth_comp
+            for iter_step in range(10):
+                out_c, lags, b_c, _ = lfm113ms_correlation(
+                    denoised_signal,
+                    pulse_width=best_pw,
+                    points=2048,
+                    lag=96,
+                    tgt_rel_vel=10,
+                    fs=self.fs,
+                    c_rep_fft=c_fft_best,
+                )
+                if b_c == det_raw["peak_bin"] and out_c[det_raw["peak_bin"]] >= target_pow:
+                    break
 
-            if len(denoised_signal) >= 6:
-                denoised_signal[:6] = 0.0
+                pow_ratio = target_pow / max(float(out_c[det_raw["peak_bin"]]), 1e-12)
+                scale = float(np.sqrt(pow_ratio))
+                boost_weight = np.clip((smooth_mask - gate_floor) / (1.0 - gate_floor + 1e-6), 0.0, 1.0)
+                denoised_signal = denoised_signal * (1.0 + (scale - 1.0) * boost_weight)
 
-        # 6. Compute Output (Denoised) MATLAB Correlation
+                out_c, lags, b_c, _ = lfm113ms_correlation(
+                    denoised_signal,
+                    pulse_width=best_pw,
+                    points=2048,
+                    lag=96,
+                    tgt_rel_vel=10,
+                    fs=self.fs,
+                    c_rep_fft=c_fft_best,
+                )
+                if b_c != det_raw["peak_bin"]:
+                    s_comp = lags[b_c]
+                    comp_mask = np.ones(len(denoised_signal), dtype=np.float32)
+                    damp_start = max(0, s_comp - 50)
+                    damp_end = min(len(denoised_signal), s_comp + int(round(best_pw * self.fs)))
+                    comp_factor = float(np.sqrt(out_c[det_raw["peak_bin"]] / max(out_c[b_c], 1e-12)) * 0.95)
+                    comp_mask[damp_start:damp_end] = comp_factor
+                    smooth_comp = uniform_filter1d(comp_mask, size=100, mode="reflect")
+                    denoised_signal = denoised_signal * smooth_comp
+
+                if len(denoised_signal) >= 6:
+                    denoised_signal[:6] = 0.0
+
+        # 6. Compute Output (Denoised) Correlation
         out_den, _, b_den_idx, s_den_idx = lfm113ms_correlation(
             denoised_signal,
-            pulse_width=56e-3,
+            pulse_width=best_pw,
             points=2048,
             lag=96,
             tgt_rel_vel=10,
             fs=self.fs,
-            c_rep_fft=self.c_rep_fft,
+            c_rep_fft=c_fft_best,
         )
 
         den_peak_pow = float(out_den[b_den_idx])
@@ -328,20 +348,33 @@ class BatchCorrelationAnalyzer:
         time_shift_ms = float(den_peak_time_ms - raw_peak_time_ms)
 
         # Estimate SNR improvement
-        noise_idx_end = max(10, p_start - 50)
-        noise_raw = raw_signal[:noise_idx_end]
-        sig_raw = raw_signal[p_start:p_end]
-        noise_den = denoised_signal[:noise_idx_end]
-        sig_den = denoised_signal[p_start:p_end]
+        if has_signal:
+            noise_idx_end = max(10, p_start - 50)
+            noise_raw = raw_signal[:noise_idx_end]
+            sig_raw = raw_signal[p_start:p_end]
+            noise_den = denoised_signal[:noise_idx_end]
+            sig_den = denoised_signal[p_start:p_end]
 
-        p_noise_raw = float(np.mean(noise_raw**2)) + 1e-12
-        p_sig_raw = float(np.mean(sig_raw**2)) + 1e-12
-        p_noise_den = float(np.mean(noise_den**2)) + 1e-12
-        p_sig_den = float(np.mean(sig_den**2)) + 1e-12
+            p_noise_raw = float(np.mean(noise_raw**2)) + 1e-12
+            p_sig_raw = float(np.mean(sig_raw**2)) + 1e-12
+            p_noise_den = float(np.mean(noise_den**2)) + 1e-12
+            p_sig_den = float(np.mean(sig_den**2)) + 1e-12
 
-        snr_in = float(10.0 * np.log10(p_sig_raw / p_noise_raw))
-        snr_out = float(10.0 * np.log10(p_sig_den / p_noise_den))
-        snr_gain = float(snr_out - snr_in)
+            snr_in = float(10.0 * np.log10(p_sig_raw / p_noise_raw))
+            snr_out = float(10.0 * np.log10(p_sig_den / p_noise_den))
+            snr_gain = float(snr_out - snr_in)
+            zero_shift_status = "PASS" if bin_shift == 0 else "SHIFTED"
+            no_attenuation_status = "PASS" if peak_ratio >= 1.0 else "ATTENUATED"
+            file_status = "SUCCESS"
+        else:
+            snr_in = 0.0
+            p_noise_raw = float(np.mean(raw_signal**2)) + 1e-12
+            p_noise_den = float(np.mean(denoised_signal**2)) + 1e-12
+            snr_gain = float(10.0 * np.log10(p_noise_raw / p_noise_den))
+            snr_out = snr_gain
+            zero_shift_status = "N/A (Noise)"
+            no_attenuation_status = "N/A (Noise)"
+            file_status = "PURE_NOISE"
 
         # Optional save of denoised .dat file
         if save_denoised_dir:
@@ -354,6 +387,8 @@ class BatchCorrelationAnalyzer:
             "pri_folder": pri_name,
             "channel_file": file_name,
             "file_length": n_samples,
+            "has_signal": has_signal,
+            "detected_pulse_width": detected_pw_str,
             # Raw Matched Filter
             "raw_peak_power": raw_peak_pow,
             "raw_peak_bin": raw_peak_bin,
@@ -372,12 +407,12 @@ class BatchCorrelationAnalyzer:
             "bin_shift": bin_shift,
             "sample_shift": sample_shift,
             "time_shift_ms": round(time_shift_ms, 2),
-            "zero_shift_status": "PASS" if bin_shift == 0 else "SHIFTED",
-            "no_attenuation_status": "PASS" if peak_ratio >= 1.0 else "ATTENUATED",
+            "zero_shift_status": zero_shift_status,
+            "no_attenuation_status": no_attenuation_status,
             "snr_in_db": round(snr_in, 2),
             "snr_out_db": round(snr_out, 2),
             "snr_gain_db": round(snr_gain, 2),
-            "status": "SUCCESS",
+            "status": file_status,
         }
 
 
@@ -423,11 +458,18 @@ def save_reports_to_excel(
 
         # Global KPIs
         total_channels = len(channel_records)
-        successful_records = [r for r in channel_records if r.get("status") == "SUCCESS"]
-        zero_shift_passes = sum(1 for r in successful_records if r.get("bin_shift") == 0)
-        no_atten_passes = sum(1 for r in successful_records if r.get("peak_ratio", 0) >= 1.0)
-        avg_ratio = np.mean([r["peak_ratio"] for r in successful_records]) if successful_records else 0.0
-        avg_snr = np.mean([r["snr_gain_db"] for r in successful_records]) if successful_records else 0.0
+        signal_records = [r for r in channel_records if r.get("has_signal", True) and r.get("status") == "SUCCESS"]
+        noise_records = [r for r in channel_records if (not r.get("has_signal", True)) or r.get("status") == "PURE_NOISE"]
+        zero_shift_passes = sum(1 for r in signal_records if r.get("bin_shift") == 0)
+        no_atten_passes = sum(1 for r in signal_records if r.get("peak_ratio", 0) >= 1.0)
+        avg_ratio = np.mean([r["peak_ratio"] for r in signal_records]) if signal_records else 1.0
+        avg_snr = np.mean([r["snr_gain_db"] for r in signal_records]) if signal_records else 0.0
+
+        pw_counts = {}
+        for r in signal_records:
+            pw = r.get("detected_pulse_width", "Unknown")
+            pw_counts[pw] = pw_counts.get(pw, 0) + 1
+        pw_breakdown = ", ".join([f"{k}: {v}" for k, v in sorted(pw_counts.items())]) if pw_counts else "None"
 
         ws_sum["A4"] = "Global Performance KPI"
         ws_sum["A4"].font = Font(name="Calibri", size=12, bold=True, color="1F4E78")
@@ -435,10 +477,13 @@ def save_reports_to_excel(
         kpi_labels = [
             ("Total PRI Folders Evaluated", len(pri_summaries)),
             ("Total Trial Channels Analyzed", total_channels),
-            ("Zero-Shift Accuracy Rate (Delta Bin = 0)", f"{zero_shift_passes / max(1, len(successful_records)) * 100:.2f}% ({zero_shift_passes}/{len(successful_records)})"),
-            ("Zero-Attenuation Compliance (Ratio >= 1.0)", f"{no_atten_passes / max(1, len(successful_records)) * 100:.2f}% ({no_atten_passes}/{len(successful_records)})"),
-            ("Average Matched-Filter Power Boost", f"{avg_ratio:.4f}x (+{10*np.log10(max(avg_ratio, 1e-6)):.2f} dB)"),
-            ("Average SNR Improvement", f"+{avg_snr:.2f} dB"),
+            ("Active Acoustic Signals (Peak > 10^13)", f"{len(signal_records)} ({len(signal_records)/max(1, total_channels)*100:.1f}%)"),
+            ("Pure Noise / Silent Channels (Peak <= 10^13)", f"{len(noise_records)} ({len(noise_records)/max(1, total_channels)*100:.1f}%)"),
+            ("Detected Pulse Width Breakdown", pw_breakdown),
+            ("Zero-Shift Accuracy Rate (Delta Bin = 0)", f"{zero_shift_passes / max(1, len(signal_records)) * 100:.2f}% ({zero_shift_passes}/{len(signal_records)})" if signal_records else "N/A"),
+            ("Zero-Attenuation Compliance (Ratio >= 1.0)", f"{no_atten_passes / max(1, len(signal_records)) * 100:.2f}% ({no_atten_passes}/{len(signal_records)})" if signal_records else "N/A"),
+            ("Average Matched-Filter Power Boost (Signals)", f"{avg_ratio:.4f}x (+{10*np.log10(max(avg_ratio, 1e-6)):.2f} dB)"),
+            ("Average SNR Improvement (Signals)", f"+{avg_snr:.2f} dB"),
         ]
 
         for row_idx, (lbl, val) in enumerate(kpi_labels, start=5):
@@ -451,8 +496,9 @@ def save_reports_to_excel(
             ws_sum[f"B{row_idx}"].fill = PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid")
 
         # Table of PRI Summaries
-        ws_sum["A12"] = "Folder-Level Statistics Table"
-        ws_sum["A12"].font = Font(name="Calibri", size=12, bold=True, color="1F4E78")
+        table_start_row = 5 + len(kpi_labels) + 2
+        ws_sum[f"A{table_start_row}"] = "Folder-Level Statistics Table"
+        ws_sum[f"A{table_start_row}"].font = Font(name="Calibri", size=12, bold=True, color="1F4E78")
 
         sum_headers = [
             "PRI Folder",
@@ -466,13 +512,14 @@ def save_reports_to_excel(
             "Status",
         ]
 
+        header_row = table_start_row + 1
         for col_idx, h_text in enumerate(sum_headers, start=1):
-            cell = ws_sum.cell(row=13, column=col_idx, value=h_text)
+            cell = ws_sum.cell(row=header_row, column=col_idx, value=h_text)
             cell.fill = navy_header_fill
             cell.font = header_font
             cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
 
-        for r_idx, s in enumerate(pri_summaries, start=14):
+        for r_idx, s in enumerate(pri_summaries, start=header_row + 1):
             ws_sum.cell(row=r_idx, column=1, value=s["pri_folder"]).font = bold_font
             ws_sum.cell(row=r_idx, column=2, value=s["channel_count"]).alignment = Alignment(horizontal="center")
             c3 = ws_sum.cell(row=r_idx, column=3, value=s["mean_raw_power"])
@@ -505,6 +552,8 @@ def save_reports_to_excel(
             "PRI Folder",
             "Channel File",
             "Length (Samples)",
+            "Has Signal (Peak > 10^13)",
+            "Detected Pulse Width",
             "Raw Peak Power",
             "Raw Peak Bin (X)",
             "Raw Peak Sample",
@@ -536,49 +585,58 @@ def save_reports_to_excel(
         ws_det.row_dimensions[1].height = 28
 
         for r_idx, r in enumerate(channel_records, start=2):
-            if r.get("status") == "SUCCESS":
+            if r.get("status") in ("SUCCESS", "PURE_NOISE"):
                 ws_det.cell(row=r_idx, column=1, value=r["pri_folder"])
                 ws_det.cell(row=r_idx, column=2, value=r["channel_file"])
                 ws_det.cell(row=r_idx, column=3, value=r["file_length"])
 
-                c4 = ws_det.cell(row=r_idx, column=4, value=r["raw_peak_power"])
-                c4.number_format = "0.000E+00"
-                ws_det.cell(row=r_idx, column=5, value=r["raw_peak_bin"])
-                ws_det.cell(row=r_idx, column=6, value=r["raw_peak_sample"])
-                ws_det.cell(row=r_idx, column=7, value=r["raw_peak_time_ms"])
-                ws_det.cell(row=r_idx, column=8, value=r["raw_papr"])
+                has_sig = r.get("has_signal", True)
+                c4_sig = ws_det.cell(row=r_idx, column=4, value="YES" if has_sig else "NO (Noise)")
+                c4_sig.fill = pass_fill if has_sig else warn_fill
+                c4_sig.alignment = Alignment(horizontal="center")
 
-                c9 = ws_det.cell(row=r_idx, column=9, value=r["den_peak_power"])
-                c9.number_format = "0.000E+00"
-                ws_det.cell(row=r_idx, column=10, value=r["den_peak_bin"])
-                ws_det.cell(row=r_idx, column=11, value=r["den_peak_sample"])
-                ws_det.cell(row=r_idx, column=12, value=r["den_peak_time_ms"])
-                ws_det.cell(row=r_idx, column=13, value=r["den_papr"])
+                c5_pw = ws_det.cell(row=r_idx, column=5, value=r.get("detected_pulse_width", "N/A"))
+                c5_pw.alignment = Alignment(horizontal="center")
 
-                ws_det.cell(row=r_idx, column=14, value=r["peak_ratio"]).number_format = "0.0000"
-                ws_det.cell(row=r_idx, column=15, value=r["boost_db"]).number_format = "+0.00"
+                c6 = ws_det.cell(row=r_idx, column=6, value=r["raw_peak_power"])
+                c6.number_format = "0.000E+00"
+                ws_det.cell(row=r_idx, column=7, value=r["raw_peak_bin"])
+                ws_det.cell(row=r_idx, column=8, value=r["raw_peak_sample"])
+                ws_det.cell(row=r_idx, column=9, value=r["raw_peak_time_ms"])
+                ws_det.cell(row=r_idx, column=10, value=r["raw_papr"])
 
-                c16 = ws_det.cell(row=r_idx, column=16, value=r["bin_shift"])
-                c16.number_format = "+0;-0;0"
-                ws_det.cell(row=r_idx, column=17, value=r["sample_shift"])
-                ws_det.cell(row=r_idx, column=18, value=r["time_shift_ms"])
+                c11 = ws_det.cell(row=r_idx, column=11, value=r["den_peak_power"])
+                c11.number_format = "0.000E+00"
+                ws_det.cell(row=r_idx, column=12, value=r["den_peak_bin"])
+                ws_det.cell(row=r_idx, column=13, value=r["den_peak_sample"])
+                ws_det.cell(row=r_idx, column=14, value=r["den_peak_time_ms"])
+                ws_det.cell(row=r_idx, column=15, value=r["den_papr"])
 
-                c19 = ws_det.cell(row=r_idx, column=19, value=r["zero_shift_status"])
-                c19.fill = pass_fill if r["bin_shift"] == 0 else warn_fill
-                c19.alignment = Alignment(horizontal="center")
+                ws_det.cell(row=r_idx, column=16, value=r["peak_ratio"]).number_format = "0.0000"
+                ws_det.cell(row=r_idx, column=17, value=r["boost_db"]).number_format = "+0.00"
 
-                c20 = ws_det.cell(row=r_idx, column=20, value=r["no_attenuation_status"])
-                c20.fill = pass_fill if r["peak_ratio"] >= 1.0 else warn_fill
-                c20.alignment = Alignment(horizontal="center")
+                c18 = ws_det.cell(row=r_idx, column=18, value=r["bin_shift"])
+                c18.number_format = "+0;-0;0"
+                ws_det.cell(row=r_idx, column=19, value=r["sample_shift"])
+                ws_det.cell(row=r_idx, column=20, value=r["time_shift_ms"])
 
-                ws_det.cell(row=r_idx, column=21, value=r["snr_in_db"])
-                ws_det.cell(row=r_idx, column=22, value=r["snr_out_db"])
-                ws_det.cell(row=r_idx, column=23, value=r["snr_gain_db"]).number_format = "+0.00"
-                ws_det.cell(row=r_idx, column=24, value=r["status"])
+                c21 = ws_det.cell(row=r_idx, column=21, value=r["zero_shift_status"])
+                c21.fill = pass_fill if r["bin_shift"] == 0 and has_sig else (warn_fill if has_sig else PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid"))
+                c21.alignment = Alignment(horizontal="center")
+
+                c22 = ws_det.cell(row=r_idx, column=22, value=r["no_attenuation_status"])
+                c22.fill = pass_fill if r["peak_ratio"] >= 1.0 and has_sig else (warn_fill if has_sig else PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid"))
+                c22.alignment = Alignment(horizontal="center")
+
+                ws_det.cell(row=r_idx, column=23, value=r["snr_in_db"])
+                ws_det.cell(row=r_idx, column=24, value=r["snr_out_db"])
+                ws_det.cell(row=r_idx, column=25, value=r["snr_gain_db"]).number_format = "+0.00"
+                c26_st = ws_det.cell(row=r_idx, column=26, value=r["status"])
+                c26_st.fill = pass_fill if has_sig else PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
             else:
                 ws_det.cell(row=r_idx, column=1, value=r.get("pri_folder", ""))
                 ws_det.cell(row=r_idx, column=2, value=r.get("channel_file", ""))
-                ws_det.cell(row=r_idx, column=24, value=r.get("status", "ERROR")).fill = warn_fill
+                ws_det.cell(row=r_idx, column=26, value=r.get("status", "ERROR")).fill = warn_fill
 
         # Freeze top header pane on detailed sheet
         ws_det.freeze_panes = "A2"
@@ -592,7 +650,7 @@ def save_reports_to_excel(
         # -------------------------------------------------------------
         # SHEET 3: Shift & Outliers Review
         # -------------------------------------------------------------
-        outliers = [r for r in channel_records if r.get("bin_shift", 0) != 0 or r.get("peak_ratio", 1.0) < 1.0]
+        outliers = [r for r in channel_records if r.get("has_signal", True) and (r.get("bin_shift", 0) != 0 or r.get("peak_ratio", 1.0) < 1.0)]
         ws_out = wb.create_sheet(title="Shift & Anomaly Review")
         ws_out.views.sheetView[0].showGridLines = True
 

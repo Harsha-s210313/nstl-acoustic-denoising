@@ -71,6 +71,9 @@ class Config:
     INFERENCE_GATING_THRESHOLD_FACTOR: float = 2.0
     CORRELATION_PEAK_CALIBRATION: bool = True
     CORRELATION_PEAK_BOOST_TARGET: float = 1.181
+    CORRELATION_PEAK_THRESHOLD: float = 1e13  # Minimum correlation peak power to consider signal present (>= 10^13)
+    AUTO_DETECT_PULSE_WIDTH: bool = True  # Automatically detect between 28ms, 56ms, 113ms
+    CANDIDATE_PULSE_WIDTHS: List[float] = field(default_factory=lambda: [28e-3, 56e-3, 113e-3])
 
     # --------------------------------------------------------------------------
     # U-Net Architecture Configuration

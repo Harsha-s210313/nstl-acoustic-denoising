@@ -6,7 +6,7 @@ envelope detection, and tensor conversions.
 import os
 import random
 import logging
-from typing import Tuple, Dict, Any, Optional, Union, List
+from typing import Tuple, Dict, Any, Optional, Union, List, Sequence
 import numpy as np
 import torch
 
@@ -500,31 +500,134 @@ def lfm113ms_correlation(
     return out_arr, bin_arr, peak_bin, peak_sample
 
 
+def detect_lfm_pulse_and_width(
+    signal: np.ndarray,
+    candidate_pws: Sequence[float] = (28e-3, 56e-3, 113e-3),
+    threshold: float = 1e13,
+    points: int = 2048,
+    lag: int = 96,
+    tgt_rel_vel: Union[float, int] = 10,
+    fs: float = 1.0 / 56e-6,
+    precomputed_ffts: Optional[Dict[float, np.ndarray]] = None,
+) -> Dict[str, Any]:
+    """
+    Evaluate LFM replica cross-correlations across multiple candidate pulse widths
+    (e.g. 28 ms, 56 ms, 113 ms) and determine if a valid acoustic signal is present
+    based on the correlation peak threshold (>= 10^13).
+
+    Returns:
+        dict containing:
+            'has_signal': bool, True if peak power > threshold (1e13), False otherwise
+            'pulse_width': float or None, best matching pulse width in seconds (None if pure noise)
+            'pulse_width_ms': float, best pulse width in milliseconds (0.0 if pure noise)
+            'peak_power': float, maximum correlation peak power
+            'peak_bin': int, 0-indexed range bin of maximum correlation peak
+            'peak_sample': int, arrival sample index
+            'papr': float, Peak-to-Median Power Ratio of best correlation
+            'correlation_output': np.ndarray, full correlation power array of best match
+            'lags': np.ndarray, sample lags array
+            'pw_results': dict, mapping each pw to (peak_power, peak_bin, peak_sample, papr)
+    """
+    signal = np.asarray(signal, dtype=np.float32).ravel()
+    pw_results = {}
+    best_pw = None
+    best_peak_pow = -1.0
+    best_out = None
+    best_lags = None
+    best_bin = 0
+    best_sample = 0
+    best_papr = 1.0
+
+    for pw in candidate_pws:
+        c_fft = precomputed_ffts.get(pw) if precomputed_ffts is not None else None
+        out, lags, p_bin, p_smp = lfm113ms_correlation(
+            signal,
+            pulse_width=pw,
+            points=points,
+            lag=lag,
+            tgt_rel_vel=tgt_rel_vel,
+            fs=fs,
+            c_rep_fft=c_fft,
+        )
+        pk_pow = float(out[p_bin]) if len(out) > 0 else 0.0
+        med_pow = float(np.median(out)) if len(out) > 0 else 1e-12
+        papr = pk_pow / (med_pow + 1e-12)
+        n_pts = int(np.floor(fs * pw))
+        norm_score = pk_pow / max(1.0, float(n_pts ** 2))
+
+        pw_results[pw] = {
+            "peak_power": pk_pow,
+            "peak_bin": p_bin,
+            "peak_sample": p_smp,
+            "papr": papr,
+            "norm_score": norm_score,
+            "out": out,
+            "lags": lags,
+        }
+
+        if pk_pow > best_peak_pow:
+            best_peak_pow = pk_pow
+            best_pw = pw
+            best_out = out
+            best_lags = lags
+            best_bin = p_bin
+            best_sample = p_smp
+            best_papr = papr
+
+    has_signal = bool(best_peak_pow > threshold)
+
+    return {
+        "has_signal": has_signal,
+        "pulse_width": best_pw if has_signal else None,
+        "pulse_width_ms": (best_pw * 1000.0) if (has_signal and best_pw is not None) else 0.0,
+        "best_candidate_pw": best_pw,
+        "peak_power": best_peak_pow,
+        "peak_bin": best_bin,
+        "peak_sample": best_sample,
+        "papr": best_papr,
+        "correlation_output": best_out,
+        "lags": best_lags,
+        "pw_results": pw_results,
+    }
+
+
 def detect_pulse_via_lfm_correlation(
     signal: np.ndarray,
     fs: float = 1.0 / 56e-6,
-    pulse_width: float = 56e-3,
+    pulse_width: Optional[float] = None,
+    candidate_pws: Sequence[float] = (28e-3, 56e-3, 113e-3),
+    threshold: float = 1e13,
     tgt_rel_vel: Union[float, int] = 10,
 ) -> Tuple[int, float, float]:
     """
     Locate pulse onset sample index and evaluate Peak-to-Average Power Ratio (PAPR)
-    using the MATLAB Lfm113ms matched-filter algorithm.
+    using the MATLAB Lfm113ms matched-filter algorithm. Supports auto pulse-width adaptation.
 
     Returns:
         peak_sample: Estimated onset sample index.
         peak_power: Peak correlation power.
         papr: Peak-to-Average Power Ratio (coherent contrast against noise floor).
     """
-    out, bins, peak_bin, peak_sample = lfm113ms_correlation(
-        signal=signal,
-        pulse_width=pulse_width,
-        tgt_rel_vel=tgt_rel_vel,
-        fs=fs,
-    )
-    peak_pow = float(out[peak_bin]) if len(out) > 0 else 0.0
-    mean_pow = float(np.mean(out)) if len(out) > 0 else 1e-12
-    papr = peak_pow / (mean_pow + 1e-12)
-    return peak_sample, peak_pow, papr
+    if pulse_width is not None:
+        out, bins, peak_bin, peak_sample = lfm113ms_correlation(
+            signal=signal,
+            pulse_width=pulse_width,
+            tgt_rel_vel=tgt_rel_vel,
+            fs=fs,
+        )
+        peak_pow = float(out[peak_bin]) if len(out) > 0 else 0.0
+        mean_pow = float(np.mean(out)) if len(out) > 0 else 1e-12
+        papr = peak_pow / (mean_pow + 1e-12)
+        return peak_sample, peak_pow, papr
+    else:
+        det = detect_lfm_pulse_and_width(
+            signal=signal,
+            candidate_pws=candidate_pws,
+            threshold=threshold,
+            tgt_rel_vel=tgt_rel_vel,
+            fs=fs,
+        )
+        return det["peak_sample"], det["peak_power"], det["papr"]
 
 
 def find_pulse_via_matched_filter(
