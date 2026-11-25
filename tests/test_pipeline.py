@@ -24,6 +24,7 @@ try:
         lfm_replica_ge,
         lfm113ms_correlation,
         detect_pulse_via_lfm_correlation,
+        detect_lfm_pulse_and_width,
         to_tensor,
     )
     from nstl_acoustic.unet import Configurable1DUNet
@@ -44,6 +45,7 @@ except ModuleNotFoundError:
         lfm_replica_ge,
         lfm113ms_correlation,
         detect_pulse_via_lfm_correlation,
+        detect_lfm_pulse_and_width,
         to_tensor,
     )
     from unet import Configurable1DUNet
@@ -379,6 +381,87 @@ def test_negative_snr_pulse_localization():
     p_onset, p_pow, p_papr = detect_pulse_via_lfm_correlation(signal, fs=fs, pulse_width=pw, tgt_rel_vel=10)
     assert abs(p_onset - 8000) <= 96, f"Expected LFM correlation onset near 8000, got {p_onset}"
     assert p_papr > 3.0, f"Expected strong PAPR contrast, got {p_papr}"
+
+
+def test_detect_lfm_pulse_and_width_synthetic_adaptation():
+    """
+    Verify auto pulse-width adaptation across 28ms, 56ms, and 113ms synthetic chirps:
+    - Automatically classifies 28ms, 56ms, and 113ms accurately
+    - Localizes pulse onset to correct range bin
+    - Produces correlation peak > 1e13
+    """
+    fs = 1.0 / 56e-6
+    candidate_pws = [28e-3, 56e-3, 113e-3]
+    np.random.seed(42)
+
+    for true_pw in candidate_pws:
+        rep = lfm_replica_ge(pulse_width=true_pw, points=2048, tgt_rel_vel=10, fs=fs)[:, 0]
+        N = int(np.floor(fs * true_pw / (1.0 + 10.0 / 1500.0)))
+        sig = np.zeros(19299, dtype=np.float32)
+        sig[8600 : 8600 + N] = np.real(rep[:N]) * 100.0
+        sig += np.random.normal(0, 20, 19299).astype(np.float32)
+
+        det = detect_lfm_pulse_and_width(sig, candidate_pws=candidate_pws, threshold=1e13, fs=fs)
+
+        assert det["has_signal"] is True
+        assert det["pulse_width"] == true_pw, f"Expected {true_pw*1000:.0f}ms, got {det['pulse_width_ms']:.0f}ms"
+        assert det["peak_power"] > 1e13, f"Expected peak > 1e13, got {det['peak_power']:.2e}"
+        # Signal was injected at sample 8600 (MATLAB bin ~98)
+        assert abs(det["peak_sample"] - 8600) <= 150, f"Expected arrival near 8600, got {det['peak_sample']}"
+
+
+def test_detect_lfm_pulse_and_width_pure_noise_threshold():
+    """
+    Verify that pure noise files without coherent LFM chirps have peak < 10^13,
+    and are flagged as has_signal=False with pulse_width=None.
+    """
+    fs = 1.0 / 56e-6
+    np.random.seed(123)
+    # Typical ambient sea noise without active acoustic ping (sigma ~ 5-8)
+    ambient_noise = np.random.normal(0, 8, 19299).astype(np.float32)
+
+    det = detect_lfm_pulse_and_width(ambient_noise, threshold=1e13, fs=fs)
+
+    assert det["has_signal"] is False
+    assert det["pulse_width"] is None
+    assert det["pulse_width_ms"] == 0.0
+    assert det["peak_power"] < 1e13
+
+    # High-variance incoherent noise burst (sigma = 30) without coherent chirp:
+    # Coherent contrast PAPR remains low (~2.2 < 3.5), correctly flagged as has_signal=False
+    loud_noise = np.random.normal(0, 30, 19299).astype(np.float32)
+    det_loud = detect_lfm_pulse_and_width(loud_noise, threshold=1e13, fs=fs)
+    assert det_loud["has_signal"] is False
+    assert det_loud["pulse_width"] is None
+
+
+def test_detect_lfm_pulse_and_width_problematic_trial_files():
+    """
+    Verify on problematic sea trial files (channel12, channel3, channel0) that:
+    - 56ms pulse width is correctly selected (not misclassified as 113ms)
+    - True coherent peak (Bin 98 for channel12 & channel3; Bin 158 for channel0) is selected
+    - No distant noise peak (such as Bin 155 or Bin 175) is selected
+    """
+    test_cases = [
+        (r"C:\Users\HARSHA\Documents\pri_generated\channel12.dat", 98, 56.0),
+        (r"C:\Users\HARSHA\Documents\pri\channel3.dat", 98, 56.0),
+        (r"C:\Users\HARSHA\Documents\pri\channel0.dat", 158, 56.0),
+    ]
+
+    for fpath, expected_bin, expected_pw_ms in test_cases:
+        if not os.path.isfile(fpath):
+            continue
+        sig = load_dat_file(fpath)
+        det = detect_lfm_pulse_and_width(sig)
+
+        assert det["has_signal"] is True
+        assert det["pulse_width_ms"] == expected_pw_ms, (
+            f"File {os.path.basename(fpath)}: expected {expected_pw_ms}ms, got {det['pulse_width_ms']}ms"
+        )
+        assert det["peak_bin"] + 1 == expected_bin, (
+            f"File {os.path.basename(fpath)}: expected MATLAB Bin {expected_bin}, got Bin {det['peak_bin']+1}"
+        )
+
 
 
 
