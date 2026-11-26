@@ -268,11 +268,29 @@ class BatchCorrelationAnalyzer:
         p_end = len(denoised_signal)
 
         if has_signal:
-            # 4. Soft Gating over Detected Physical Chirp Span (28ms, 56ms, or 113ms)
+            # 4. Soft Gating over Detected Physical Chirp Span & Reverberation Tail
             p_len = int(round(best_pw * self.fs))
             p_margin = int(round(0.015 * self.fs))  # ~268 samples
+
+            # Envelope decay tracking to preserve full reverberation tail without truncation:
+            w_len = max(32, int(round(0.005 * self.fs)))
+            env = np.sqrt(np.maximum(uniform_filter1d(denoised_signal**2, size=w_len, mode="reflect"), 1e-12))
+            ref_zone_end = max(1000, raw_peak_sample - p_margin)
+            bg_floor = float(np.median(env[:ref_zone_end])) if ref_zone_end > 0 else float(np.median(env))
+            pk_env = float(np.max(env))
+            thresh_decay = max(2.5 * bg_floor, bg_floor + 0.05 * (pk_env - bg_floor))
+
+            decay_idx = raw_peak_sample + p_len
+            search_limit = min(len(denoised_signal), raw_peak_sample + int(round(0.180 * self.fs)))
+            for idx in range(raw_peak_sample + p_len, search_limit):
+                if env[idx] <= thresh_decay:
+                    decay_idx = idx
+                    break
+            else:
+                decay_idx = search_limit
+
             p_start = max(0, raw_peak_sample - p_margin)
-            p_end = min(len(denoised_signal), raw_peak_sample + p_len + p_margin)
+            p_end = min(len(denoised_signal), decay_idx + p_margin)
 
             gate_mask = np.full(len(denoised_signal), gate_floor, dtype=np.float32)
             gate_mask[p_start:p_end] = 1.0

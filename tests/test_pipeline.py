@@ -25,6 +25,7 @@ try:
         lfm113ms_correlation,
         detect_pulse_via_lfm_correlation,
         detect_lfm_pulse_and_width,
+        estimate_pulse_width_rms,
         to_tensor,
     )
     from nstl_acoustic.unet import Configurable1DUNet
@@ -46,6 +47,7 @@ except ModuleNotFoundError:
         lfm113ms_correlation,
         detect_pulse_via_lfm_correlation,
         detect_lfm_pulse_and_width,
+        estimate_pulse_width_rms,
         to_tensor,
     )
     from unet import Configurable1DUNet
@@ -461,6 +463,53 @@ def test_detect_lfm_pulse_and_width_problematic_trial_files():
         assert det["peak_bin"] + 1 == expected_bin, (
             f"File {os.path.basename(fpath)}: expected MATLAB Bin {expected_bin}, got Bin {det['peak_bin']+1}"
         )
+
+
+def test_estimate_pulse_width_rms():
+    """
+    Verify RMS active window duration estimation on synthetic chirps:
+    - 28ms chirp measures span ~28-35 ms
+    - 56ms chirp measures span ~56-65 ms
+    - 113ms chirp measures span ~110-120 ms
+    """
+    fs = 1.0 / 56e-6
+    for true_pw, min_dur, max_dur in [
+        (28e-3, 25.0, 38.0),
+        (56e-3, 50.0, 70.0),
+        (113e-3, 105.0, 125.0),
+    ]:
+        pts = 4096 if true_pw > 70e-3 else 2048
+        N = int(np.floor(fs * true_pw / (1.0 + 10.0 / 1500.0)))
+        rep = lfm_replica_ge(pulse_width=true_pw, points=pts, tgt_rel_vel=10, fs=fs)[:N, 0]
+        sig = np.zeros(19299, dtype=np.float32)
+        sig[8600 : 8600 + N] = np.real(rep) * 50.0
+        sig += np.random.normal(0, 15, 19299).astype(np.float32)
+
+        pw_est, dur_ms, contrast, l, r = estimate_pulse_width_rms(sig, fs=fs)
+        assert min_dur <= dur_ms <= max_dur, f"Expected duration between {min_dur} and {max_dur} ms, got {dur_ms:.1f} ms"
+        assert contrast > 2.0
+
+
+def test_lfm113ms_correlation_113ms_zero_shift():
+    """
+    Verify that 113ms pulse correlation with 113ms replica produces 0 bin error (Bin 98)
+    and high PAPR without circular wraparound aliasing.
+    """
+    fs = 1.0 / 56e-6
+    pw = 113e-3
+    rep = lfm_replica_ge(pulse_width=pw, points=4096, tgt_rel_vel=10, fs=fs)[:, 0]
+    N = int(np.floor(fs * pw / (1.0 + 10.0 / 1500.0)))
+    sig = np.zeros(19299, dtype=np.float32)
+    sig[8600 : 8600 + N] = np.real(rep[:N]) * 50.0
+    sig += np.random.normal(0, 15, 19299).astype(np.float32)
+
+    out, lags, peak_bin, peak_sample = lfm113ms_correlation(sig, pulse_width=pw, fs=fs)
+    matlab_bin = peak_bin + 1
+    assert matlab_bin == 98, f"Expected MATLAB Bin 98 for sample 8600 injection, got Bin {matlab_bin}"
+    assert abs(peak_sample - 8600) <= 96
+    papr = float(out[peak_bin]) / float(np.median(out))
+    assert papr > 50.0, f"Expected high PAPR for matched 113ms replica, got {papr:.1f}"
+
 
 
 

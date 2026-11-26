@@ -412,16 +412,73 @@ def precompute_lfm_replica_fft(
     fs: float = 1.0 / 56e-6,
 ) -> np.ndarray:
     """Precompute and return the conjugated FFT of the analytical LFM replica."""
+    effective_points = 4096 if (pulse_width > 70e-3 or points > 2048) else 2048
     rep = lfm_replica_ge(
         pulse_width=pulse_width,
-        points=points,
+        points=effective_points,
         tgt_rel_vel=tgt_rel_vel,
         c=c,
         f0_start=f0_start,
         f1_end=f1_end,
         fs=fs,
     )
-    return np.conj(np.fft.fft(rep[:, 0], n=points))
+    return np.conj(np.fft.fft(rep[:, 0], n=effective_points))
+
+
+def estimate_pulse_width_rms(
+    signal: np.ndarray,
+    fs: float = 1.0 / 56e-6,
+    window_ms: float = 5.0,
+) -> Tuple[Optional[float], float, float, int, int]:
+    """
+    Estimate acoustic pulse width by evaluating the RMS active energy window length.
+    
+    1. Zero-phase bandpass filter to LFM transmission band (2.5 - 6.5 kHz).
+    2. Compute sliding RMS energy envelope over 5 ms window (~89 samples).
+    3. Determine background noise floor and peak envelope value.
+    4. Measure the contiguous pulse duration where RMS envelope exceeds adaptive threshold.
+    
+    Returns:
+        estimated_pw: Best matching pulse width in seconds (28e-3, 56e-3, 113e-3),
+                      or None if pure noise / insufficient contrast.
+        duration_ms: Measured active pulse envelope duration in milliseconds.
+        contrast: Peak-to-Noise-Floor ratio of the envelope.
+        start_sample: Estimated onset sample index.
+        end_sample: Estimated offset sample index.
+    """
+    sig = np.asarray(signal, dtype=np.float32).ravel()
+    bpf = apply_bandpass_filter(sig, fs=fs, lowcut=2500.0, highcut=6500.0)
+    w_len = max(16, int(round(window_ms * 1e-3 * fs)))
+    rms = compute_rms_envelope(bpf, window=w_len)
+
+    floor = float(np.percentile(rms, 25.0))
+    peak = float(np.max(rms))
+    contrast = peak / (floor + 1e-12)
+
+    if contrast < 1.8:
+        return None, 0.0, contrast, 0, 0
+
+    thresh = floor + 0.15 * (peak - floor)
+    pk_idx = int(np.argmax(rms))
+
+    l = pk_idx
+    while l > 0 and rms[l - 1] > thresh:
+        l -= 1
+    r = pk_idx
+    while r < len(rms) - 1 and rms[r + 1] > thresh:
+        r += 1
+
+    span_samples = r - l + 1
+    duration_ms = span_samples / fs * 1000.0
+
+    if duration_ms >= 105.0:
+        pw_est = 113e-3
+    elif duration_ms <= 38.0:
+        pw_est = 28e-3
+    else:
+        pw_est = 56e-3
+
+    return pw_est, duration_ms, contrast, l, r
 
 
 def lfm113ms_correlation(
@@ -440,6 +497,8 @@ def lfm113ms_correlation(
     Block-FFT cross-correlation algorithm faithful to MATLAB Lfm113ms.m.
     Processes the raw recording in overlapping blocks and computes matched-filter power
     binned into range bins of width `lag` samples.
+    Supports multi-pulse widths (28ms, 56ms, 113ms) with zero circular aliasing
+    and unified range bin delay mapping (step=960 samples, range_bins=11).
 
     Returns:
         out_powers: 1D float32 array of peak squared powers across range bins.
@@ -448,46 +507,48 @@ def lfm113ms_correlation(
         peak_sample_idx: Approximate sample index of the true coherent pulse arrival in signal.
     """
     signal = np.asarray(signal, dtype=np.float32).ravel()
+    # For pulses longer than 70ms (e.g. 113ms, ~2004 samples), use 4096-point FFT to eliminate
+    # circular time aliasing, while keeping range_bins=11 and step=960 for exact bin alignment.
+    effective_points = 4096 if (pulse_width > 70e-3 or points > 2048) else 2048
     n_smp = len(signal)
-    if n_smp < points:
-        pad_w = points - n_smp
+    if n_smp < effective_points:
+        pad_w = effective_points - n_smp
         signal = np.pad(signal, (0, pad_w), mode="constant")
         n_smp = len(signal)
 
-    range_bins = int(np.floor((points - 990) / lag))
-    if range_bins <= 0:
-        range_bins = 1
-    step = lag * (range_bins - 1)
-    if step <= 0:
-        step = points // 2
+    range_bins = 11
+    step = lag * (range_bins - 1)  # 960 samples
 
     if c_rep_fft is None:
         rep = lfm_replica_ge(
             pulse_width=pulse_width,
-            points=points,
+            points=effective_points,
             tgt_rel_vel=tgt_rel_vel,
             c=c,
             f0_start=f0_start,
             f1_end=f1_end,
             fs=fs,
         )
-        c_rep_fft = np.conj(np.fft.fft(rep[:, 0], n=points))
+        c_rep_fft = np.conj(np.fft.fft(rep[:, 0], n=effective_points))
+
+    # Scale factor to align FFT power scale to standard 2048 points
+    scale_factor = (2048.0 / float(effective_points)) ** 2
 
     out_list = []
     bin_centers = []
 
-    for i in range(0, n_smp - points + 1, step):
-        x = signal[i : i + points]
-        y = np.fft.fft(x, n=points)
+    for i in range(0, n_smp - effective_points + 1, step):
+        x = signal[i : i + effective_points]
+        y = np.fft.fft(x, n=effective_points)
         mul = y * c_rep_fft
         # In MATLAB: iff = abs(ifft(mul) * points).^2
-        iff = np.abs(np.fft.ifft(mul) * points) ** 2
+        iff = np.abs(np.fft.ifft(mul) * effective_points) ** 2
         for k in range(range_bins):
             first = k * lag
-            last = min(first + lag, points)
+            last = min(first + lag, effective_points)
             sub_iff = iff[first:last]
             max_rel = int(np.argmax(sub_iff))
-            out_list.append(float(sub_iff[max_rel]))
+            out_list.append(float(sub_iff[max_rel]) * scale_factor)
             bin_centers.append(int(i + first + max_rel))
 
     out_arr = np.array(out_list, dtype=np.float32)
@@ -511,9 +572,10 @@ def detect_lfm_pulse_and_width(
     precomputed_ffts: Optional[Dict[float, np.ndarray]] = None,
 ) -> Dict[str, Any]:
     """
-    Evaluate LFM replica cross-correlations across multiple candidate pulse widths
-    (e.g. 28 ms, 56 ms, 113 ms) and determine if a valid acoustic signal is present
-    based on the correlation peak threshold (>= 10^13).
+    Evaluate LFM replica cross-correlations across candidate pulse widths
+    (28 ms, 56 ms, 113 ms) and determine if a valid acoustic signal is present
+    based on the correlation peak threshold (>= 10^13) and coherent PAPR contrast.
+    Fuses RMS window length estimation with matched filter contrast.
 
     Returns:
         dict containing:
@@ -526,6 +588,8 @@ def detect_lfm_pulse_and_width(
             'papr': float, Peak-to-Median Power Ratio of best correlation
             'correlation_output': np.ndarray, full correlation power array of best match
             'lags': np.ndarray, sample lags array
+            'rms_duration_ms': float, measured RMS envelope active duration
+            'rms_contrast': float, RMS envelope peak-to-noise ratio
             'pw_results': dict, mapping each pw to (peak_power, peak_bin, peak_sample, papr)
     """
     signal = np.asarray(signal, dtype=np.float32).ravel()
@@ -564,6 +628,9 @@ def detect_lfm_pulse_and_width(
     max_papr_overall = max((pw_results[pw]["papr"] for pw in candidate_pws), default=1.0)
     has_signal = bool(max_pk_overall > threshold and max_papr_overall >= 3.5)
 
+    # RMS window length evaluation
+    rms_pw, rms_dur_ms, rms_contrast, l_rms, r_rms = estimate_pulse_width_rms(signal, fs=fs)
+
     if not has_signal:
         ref_pw = 56e-3 if 56e-3 in candidate_pws else candidate_pws[0]
         ref = pw_results[ref_pw]
@@ -578,51 +645,29 @@ def detect_lfm_pulse_and_width(
             "papr": ref["papr"],
             "correlation_output": ref["out"],
             "lags": ref["lags"],
+            "rms_duration_ms": rms_dur_ms,
+            "rms_contrast": rms_contrast,
             "pw_results": pw_results,
         }
 
     # Signal presence confirmed (> 10^13).
-    # Determine anchor range bin for signal arrival:
-    # 56ms is the reference naval telemetry standard.
-    # If 113ms or 28ms has overwhelming coherent contrast (PAPR > 2x 56ms and higher power), anchor on that.
-    papr56 = pw_results.get(56e-3, {}).get("papr", 1.0) if 56e-3 in pw_results else 1.0
-    papr28 = pw_results.get(28e-3, {}).get("papr", 1.0) if 28e-3 in pw_results else 1.0
-    papr113 = pw_results.get(113e-3, {}).get("papr", 1.0) if 113e-3 in pw_results else 1.0
-
+    # Coherent Multi-Pulse Width Decision Fusion:
     pk56 = pw_results.get(56e-3, {}).get("peak_power", 0.0) if 56e-3 in pw_results else 0.0
     pk28 = pw_results.get(28e-3, {}).get("peak_power", 0.0) if 28e-3 in pw_results else 0.0
     pk113 = pw_results.get(113e-3, {}).get("peak_power", 0.0) if 113e-3 in pw_results else 0.0
 
-    if 113e-3 in candidate_pws and papr113 > 2.0 * max(papr56, papr28) and pk113 > 3.0 * pk56:
-        anchor_pw = 113e-3
-    elif 28e-3 in candidate_pws and papr28 > 2.0 * max(papr56, papr113) and pk28 > 1.5 * pk56:
-        anchor_pw = 28e-3
-    elif 56e-3 in candidate_pws:
-        anchor_pw = 56e-3
-    else:
-        anchor_pw = max(candidate_pws, key=lambda p: pw_results[p]["papr"])
+    papr56 = pw_results.get(56e-3, {}).get("papr", 1.0) if 56e-3 in pw_results else 1.0
+    papr28 = pw_results.get(28e-3, {}).get("papr", 1.0) if 28e-3 in pw_results else 1.0
+    papr113 = pw_results.get(113e-3, {}).get("papr", 1.0) if 113e-3 in pw_results else 1.0
 
-    anchor_bin = pw_results[anchor_pw]["peak_bin"]
-
-    # Measure local peak power around anchor_bin (+/- 3 bins) for each candidate
-    local_pks = {}
-    for pw in candidate_pws:
-        out = pw_results[pw]["out"]
-        b_min = max(0, anchor_bin - 3)
-        b_max = min(len(out), anchor_bin + 4)
-        local_pks[pw] = float(np.max(out[b_min:b_max])) if len(out) > 0 else 0.0
-
-    loc56 = local_pks.get(56e-3, 0.0)
-    loc113 = local_pks.get(113e-3, 0.0)
-    loc28 = local_pks.get(28e-3, 0.0)
-
-    # Coherent physical decision rules:
-    # 1. A true 113ms pulse produces > 10x-40x higher power than 56ms, with much higher PAPR.
-    # 2. A true 28ms pulse produces > 5x-10x higher power than 56ms, with higher PAPR.
-    # 3. For a 56ms pulse, 56ms produces ~3-4x higher power than 28ms, and higher local power and PAPR than 113ms.
-    if 113e-3 in candidate_pws and loc113 > 3.0 * loc56 and papr113 > 1.5 * papr56:
+    # Decision Fusion Rules:
+    # 1. 113 ms pulse:
+    # A true 113 ms chirp integrates coherently over ~2004 samples, producing > 10x-500x higher power than 56 ms,
+    # or RMS window duration >= 105 ms with pk113 > 2.2 * pk56.
+    # On a 56 ms signal or noise, pk113 / pk56 is at most ~2.0 (the length ratio N113/N56).
+    if 113e-3 in candidate_pws and ((pk113 > 3.0 * pk56) or (rms_dur_ms >= 105.0 and pk113 > 2.2 * pk56)):
         best_pw = 113e-3
-    elif 28e-3 in candidate_pws and loc28 > 1.3 * loc56 and papr28 > 1.2 * papr56:
+    elif 28e-3 in candidate_pws and ((pk28 > 1.3 * pk56 and papr28 > papr56) or (rms_dur_ms <= 38.0 and rms_contrast >= 2.0 and pk28 > 0.7 * pk56)):
         best_pw = 28e-3
     elif 56e-3 in candidate_pws:
         best_pw = 56e-3
@@ -648,6 +693,8 @@ def detect_lfm_pulse_and_width(
         "papr": best_papr,
         "correlation_output": best_out,
         "lags": best_lags,
+        "rms_duration_ms": rms_dur_ms,
+        "rms_contrast": rms_contrast,
         "pw_results": pw_results,
     }
 

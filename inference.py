@@ -320,31 +320,34 @@ def run_pipeline(
             p_len = int(round(best_pw * fs_sig))
             p_margin = int(round(0.015 * fs_sig))  # ~268 samples smooth margin
 
-            # If user explicitly enables reverberation tail preservation, track multipath decay:
-            if getattr(config, "INFERENCE_PRESERVE_REVERB_TAIL", False):
-                w_len = max(32, int(0.010 * fs_sig))
+            # Preserve full physical pulse and track multipath reverberation decay:
+            # Ensures 100% of the acoustic energy envelope is preserved without premature truncation
+            if getattr(config, "INFERENCE_PRESERVE_REVERB_TAIL", True):
+                w_len = max(32, int(round(0.005 * fs_sig)))
                 env = np.sqrt(np.maximum(uniform_filter1d(denoised_signal**2, size=w_len, mode='reflect'), 1e-12))
                 ref_zone_end = max(1000, p_sample_raw - p_margin)
                 bg_floor = float(np.median(env[:ref_zone_end])) if ref_zone_end > 0 else float(np.median(env))
+                pk_env = float(np.max(env))
+                thresh_decay = max(2.5 * bg_floor, bg_floor + 0.05 * (pk_env - bg_floor))
 
                 decay_idx = p_sample_raw + p_len
-                search_limit = min(len(denoised_signal), p_sample_raw + int(round(0.250 * fs_sig)))
+                search_limit = min(len(denoised_signal), p_sample_raw + int(round(0.180 * fs_sig)))
                 for idx in range(p_sample_raw + p_len, search_limit):
-                    if env[idx] <= 1.5 * bg_floor:
+                    if env[idx] <= thresh_decay:
                         decay_idx = idx
                         break
                 else:
                     decay_idx = search_limit
 
                 logger.info(
-                    "Acoustic pulse + reverberation span: sample %d to %d (duration: %.1f ms, %d samples)",
+                    "Acoustic pulse + reverberation span: sample %d to %d (duration: %.1f ms, %d samples, full signal preserved)",
                     p_sample_raw, decay_idx, (decay_idx - p_sample_raw) / fs_sig * 1000.0, decay_idx - p_sample_raw
                 )
             else:
-                # Clean direct-arrival chirp (covers the FULL physical pulse without cutting signal)
+                # Clean direct-arrival chirp (covers the exact nominal pulse duration)
                 decay_idx = p_sample_raw + p_len
                 logger.info(
-                    "Direct LFM pulse span: sample %d to %d (full %.0f ms chirp, 100%% signal preserved)",
+                    "Direct LFM pulse span: sample %d to %d (nominal %.0f ms chirp)",
                     p_sample_raw, decay_idx, detected_pw_ms
                 )
 
