@@ -278,14 +278,15 @@ def generate_physics_based_synthetic_pair(
 def generate_all_data(
     cfg: Optional[Config] = None,
     num_synthetic: int = 32,
+    num_detector_noise: int = 64,
     num_trial_pri: int = 3,
     channels_per_pri: int = 4,
     artefacts: bool = False,
     plot_sample: bool = False,
 ) -> None:
     """
-    Generate synthetic clean/noisy dataset and realistic trial dataset.
-    All data is generated with physically realistic ocean acoustic properties.
+    Generate synthetic dataset, detector dataset (Signal vs Noise across 28ms/56ms/113ms),
+    and realistic trial dataset. All data is generated with physically realistic ocean acoustic properties.
     """
     config = cfg or default_config
     config.validate()
@@ -294,9 +295,13 @@ def generate_all_data(
     logger.info("Generating Physics-Based Synthetic Clean and Noisy Pairs (%d pairs)...", num_synthetic)
     clean_dir = os.path.join(config.SYNTHETIC_DATA_DIR, config.SYNTHETIC_CLEAN_SUBDIR)
     noisy_dir = os.path.join(config.SYNTHETIC_DATA_DIR, config.SYNTHETIC_NOISY_SUBDIR)
+    det_sig_dir = os.path.join(config.DETECTOR_DATA_DIR, "signal")
+    det_noise_dir = os.path.join(config.DETECTOR_DATA_DIR, "noise")
 
     ensure_dir(clean_dir)
     ensure_dir(noisy_dir)
+    ensure_dir(det_sig_dir)
+    ensure_dir(det_noise_dir)
 
     # 1. Synthetic clean/noisy pairs for pretraining
     fs = config.SAMPLE_RATE
@@ -316,6 +321,83 @@ def generate_all_data(
 
         write_dat_with_optional_artefacts(os.path.join(clean_dir, filename), clean_sig, inject_artefacts=False)
         write_dat_with_optional_artefacts(os.path.join(noisy_dir, filename), noisy_sig, inject_artefacts=artefacts, rng=rng)
+        write_dat_with_optional_artefacts(os.path.join(det_sig_dir, filename), noisy_sig, inject_artefacts=artefacts, rng=rng)
+
+    # 2. Trial-domain multi-pulse detector data (28ms, 56ms, 113ms chirps vs matched pure ocean noise)
+    # Use the IDENTICAL noise generator for both classes so the CNN cannot shortcut on noise color/texture,
+    # forcing it to learn the genuine coherent LFM chirp signature across SNRs (-2 dB to +22 dB).
+    logger.info("Generating Multi-Pulse Detector Signal & Pure Noise Recordings (%d pairs)...", num_detector_noise)
+    trial_fs_det = config.TRIAL_SAMPLE_RATE
+    det_len = config.SIGNAL_LENGTH  # Padded uniformly for batched training
+
+    def _make_ocean_noise_bed(length: int, r: np.random.RandomState) -> np.ndarray:
+        base_std = float(r.uniform(12.0, 40.0))
+        wn = r.normal(0.0, base_std, size=length).astype(np.float32)
+        alpha_ar = float(r.uniform(0.45, 0.85))
+        colored = lfilter([1.0 - alpha_ar], [1.0, -alpha_ar], wn).astype(np.float32)
+        white_hf = r.normal(0.0, base_std * 0.4, size=length).astype(np.float32)
+        bed = colored + white_hf
+        # Normalize noise RMS variation and optionally add impulsive snapping shrimp clicks
+        if r.random() < 0.5:
+            for _ in range(int(r.randint(1, 6))):
+                idx_s = int(r.randint(50, length - 50))
+                bed[idx_s : idx_s + 2] += float(r.uniform(80.0, 380.0) * r.choice([-1.0, 1.0]))
+        if length >= 6:
+            bed[:6] = 0.0
+        return bed.astype(np.float32)
+
+    for i in range(1, num_detector_noise + 1):
+        # Signal sample (covering 28ms, 56ms, 113ms across low-to-high SNR using same ocean noise bed)
+        pw_s = float([28e-3, 56e-3, 113e-3][(i - 1) % 3])
+        p_len_s = int(round(pw_s * trial_fs_det))
+        start_s = int(rng.randint(1500, det_len - p_len_s - 2500))
+        amp_s = float(rng.uniform(70.0, 520.0))
+        noise_bed_sig = _make_ocean_noise_bed(det_len, rng)
+
+        chirp_clean = generate_lfm_pulse(
+            fs=trial_fs_det,
+            duration_samples=det_len,
+            pulse_samples=p_len_s,
+            start_sample=start_s,
+            f_start=3142.86,
+            f_end=5642.86,
+            amplitude=amp_s,
+            decay_rate=float(rng.uniform(0.0, 0.4)),
+        )
+        # Add realistic multipath echoes
+        n_echo = int(rng.randint(1, 4))
+        for _ in range(n_echo):
+            d_echo = int(rng.randint(80, 1200))
+            g_echo = float(rng.uniform(0.2, 0.55))
+            chirp_clean += g_echo * generate_lfm_pulse(
+                fs=trial_fs_det,
+                duration_samples=det_len,
+                pulse_samples=p_len_s,
+                start_sample=min(det_len - p_len_s - 1, start_s + d_echo),
+                f_start=3142.86,
+                f_end=5642.86,
+                amplitude=amp_s,
+                decay_rate=0.2,
+            )
+
+        det_trial_sig = chirp_clean + noise_bed_sig
+        if len(det_trial_sig) >= 6:
+            det_trial_sig[:6] = 0.0
+        write_dat_with_optional_artefacts(
+            os.path.join(det_sig_dir, f"det_trial_sig_{i:04d}.dat"),
+            det_trial_sig,
+            inject_artefacts=artefacts,
+            rng=rng,
+        )
+
+        # Pure ambient ocean noise + clicks (exact same noise distribution, ZERO chirp)
+        ocean_noise = _make_ocean_noise_bed(det_len, rng)
+        write_dat_with_optional_artefacts(
+            os.path.join(det_noise_dir, f"det_noise_{i:04d}.dat"),
+            ocean_noise,
+            inject_artefacts=artefacts,
+            rng=rng,
+        )
 
     # 3. Realistic trial recordings matching Image 1 & sea trial dataset
     logger.info("Generating Trial Datasets (17.8 kHz bandpass-sampled recordings, 19,299 samples)...")
@@ -387,6 +469,7 @@ def generate_all_data(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Generate Synthetic & Trial Hydrophone Datasets")
     parser.add_argument("--num-synthetic", type=int, default=32, help="Number of synthetic clean/noisy pairs")
+    parser.add_argument("--num-detector-noise", type=int, default=64, help="Number of detector signal/noise files")
     parser.add_argument("--num-trial-pri", type=int, default=3, help="Number of trial PRIs")
     parser.add_argument("--channels-per-pri", type=int, default=4, help="Channels per trial PRI")
     parser.add_argument("--artefacts", action="store_true", help="Inject realistic artefacts (clipping, comments, CRLF)")
@@ -395,6 +478,7 @@ if __name__ == "__main__":
 
     generate_all_data(
         num_synthetic=args.num_synthetic,
+        num_detector_noise=args.num_detector_noise,
         num_trial_pri=args.num_trial_pri,
         channels_per_pri=args.channels_per_pri,
         artefacts=args.artefacts,

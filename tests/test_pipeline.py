@@ -26,9 +26,15 @@ try:
         detect_pulse_via_lfm_correlation,
         detect_lfm_pulse_and_width,
         estimate_pulse_width_rms,
+        parse_pulse_width_value,
+        load_nvram_pulse_widths,
+        lookup_nvram_pulse_width,
+        resolve_pri_pulse_width_consensus,
         to_tensor,
     )
+    from nstl_acoustic.detector import SignalDetectorCNN
     from nstl_acoustic.unet import Configurable1DUNet
+    from nstl_acoustic.batch_pri_correlation_analysis import run_batch_analysis
     from nstl_acoustic.denoiser_finetune import (
         UnsupervisedNoiseSuppressionLoss,
         TrialDataFineTuner,
@@ -48,9 +54,15 @@ except ModuleNotFoundError:
         detect_pulse_via_lfm_correlation,
         detect_lfm_pulse_and_width,
         estimate_pulse_width_rms,
+        parse_pulse_width_value,
+        load_nvram_pulse_widths,
+        lookup_nvram_pulse_width,
+        resolve_pri_pulse_width_consensus,
         to_tensor,
     )
+    from detector import SignalDetectorCNN
     from unet import Configurable1DUNet
+    from batch_pri_correlation_analysis import run_batch_analysis
     from denoiser_finetune import (
         UnsupervisedNoiseSuppressionLoss,
         TrialDataFineTuner,
@@ -509,6 +521,119 @@ def test_lfm113ms_correlation_113ms_zero_shift():
     assert abs(peak_sample - 8600) <= 96
     papr = float(out[peak_bin]) / float(np.median(out))
     assert papr > 50.0, f"Expected high PAPR for matched 113ms replica, got {papr:.1f}"
+
+
+def test_signal_detector_cnn_shapes_and_inference():
+    """
+    Verify Stage 1 SignalDetectorCNN handles arbitrary input lengths and
+    accurately distinguishes synthetic LFM signals from pure ocean noise.
+    """
+    cfg = Config()
+    model = SignalDetectorCNN(cfg=cfg)
+    model.eval()
+
+    for length in (5000, 19299, 25000, 28227):
+        x = torch.randn(2, 1, length)
+        preds, probs = model.predict(x)
+        assert preds.shape == (2,)
+        assert probs.shape == (2, 2)
+        assert torch.allclose(probs.sum(dim=-1), torch.ones(2), atol=1e-5)
+
+    # If trained checkpoint exists, verify classification accuracy on synthetic chirp vs noise
+    ckpt_path = cfg.DETECTOR_CHECKPOINT
+    if os.path.isfile(ckpt_path):
+        model.load_state_dict(torch.load(ckpt_path, map_location="cpu")["model_state_dict"])
+        model.eval()
+        fs = 1.0 / 56e-6
+        rep = lfm_replica_ge(56e-3, 2048, 10, fs=fs)[:, 0]
+        N = int(np.floor(fs * 56e-3 / (1.0 + 10.0 / 1500.0)))
+        rng = np.random.RandomState(42)
+
+        sig = rng.normal(0, 15, 19299).astype(np.float32)
+        sig[8600 : 8600 + N] += np.real(rep[:N]) * 250.0
+        n_sig, _, _ = normalize_signal(sig)
+        p_sig, _ = model.predict(to_tensor(n_sig))
+        assert int(p_sig[0].item()) == 1
+
+        pure_noise = rng.normal(0, 15, 19299).astype(np.float32)
+        n_noise, _, _ = normalize_signal(pure_noise)
+        p_noise, _ = model.predict(to_tensor(n_noise))
+        assert int(p_noise[0].item()) == 0
+
+
+def test_rms_and_correlation_index_error_resilience():
+    """
+    Ensure estimate_pulse_width_rms, lfm113ms_correlation, and detect_lfm_pulse_and_width
+    never raise IndexError across empty, short, flat, or multi-pulse signals, and return
+    uniform bin counts across 28ms, 56ms, and 113ms.
+    """
+    fs = 1.0 / 56e-6
+
+    # 1. Edge-case lengths (empty, tiny, short)
+    for n in (0, 5, 50, 500, 3000):
+        arr = np.zeros(n, dtype=np.float32)
+        pw_est, dur, contrast, l, r = estimate_pulse_width_rms(arr, fs=fs)
+        assert pw_est is None
+        out, bins, pb, ps = lfm113ms_correlation(arr, pulse_width=113e-3, fs=fs)
+        assert len(out) >= 1 and 0 <= pb < len(out)
+        det = detect_lfm_pulse_and_width(arr, fs=fs)
+        assert det["has_signal"] is False
+
+    # 2. Identical range-bin array lengths across 28ms, 56ms, and 113ms
+    sig_19k = np.random.randn(19299).astype(np.float32)
+    o28, _, _, _ = lfm113ms_correlation(sig_19k, pulse_width=28e-3, points=2048, fs=fs)
+    o56, _, _, _ = lfm113ms_correlation(sig_19k, pulse_width=56e-3, points=2048, fs=fs)
+    o113, _, _, _ = lfm113ms_correlation(sig_19k, pulse_width=113e-3, points=4096, fs=fs)
+    assert len(o28) == len(o56) == len(o113), (
+        f"Range-bin length mismatch across pulse widths: {len(o28)}, {len(o56)}, {len(o113)}"
+    )
+
+
+def test_nvram_parsing_and_batch_pri_consensus():
+    """
+    Verify NVRAM CSV parsing, lookup normalization, PRI consensus voting,
+    and end-to-end run_batch_analysis without IndexError or bin shift.
+    """
+    assert parse_pulse_width_value("56ms") == 56e-3
+    assert parse_pulse_width_value(113) == 113e-3
+    assert parse_pulse_width_value(0.028) == 28e-3
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        nvram_csv = os.path.join(tmp_dir, "nvram.csv")
+        with open(nvram_csv, "w", encoding="utf-8") as f:
+            f.write("PRI,PulseWidth\nPRI_01,56ms\nPRI_02,113ms\n")
+
+        nv_map = load_nvram_pulse_widths(nvram_csv)
+        assert lookup_nvram_pulse_width(nv_map, "PRI_01") == 56e-3
+        assert lookup_nvram_pulse_width(nv_map, "pri_1") == 56e-3
+        assert lookup_nvram_pulse_width(nv_map, "PRI_02") == 113e-3
+
+        # Build miniature PRI_01 (56ms) and PRI_02 (pure noise) folders
+        fs = 1.0 / 56e-6
+        rng = np.random.RandomState(99)
+        p1_dir = os.path.join(tmp_dir, "data", "PRI_01")
+        os.makedirs(p1_dir, exist_ok=True)
+        rep56 = lfm_replica_ge(56e-3, 2048, 10, fs=fs)[:, 0]
+        N56 = int(np.floor(fs * 56e-3 / (1.0 + 10.0 / 1500.0)))
+        for ch_i in range(1, 3):
+            sig = rng.normal(0, 15, 19299).astype(np.float32)
+            sig[8600 : 8600 + N56] += np.real(rep56[:N56]) * 180.0
+            save_dat_file(os.path.join(p1_dir, f"channel00{ch_i}.dat"), sig)
+
+        out_dir = os.path.join(tmp_dir, "out")
+        res = run_batch_analysis(
+            data_dir=os.path.join(tmp_dir, "data"),
+            output_dir=out_dir,
+            nvram_path=nvram_csv,
+            save_denoised=True,
+        )
+        assert res["total_files"] == 2
+        for rec in res["channel_records"]:
+            assert rec["detected_pulse_width"] == "56ms"
+            assert rec["pw_source"] == "NVRAM"
+            assert rec["bin_shift"] == 0
+            assert os.path.isfile(os.path.join(out_dir, "denoised_dat", "PRI_01", rec["channel_file"]))
+
 
 
 

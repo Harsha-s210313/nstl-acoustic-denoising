@@ -17,6 +17,7 @@ from .utils import (
     to_tensor,
     ensure_dir,
 )
+from .detector import SignalDetectorCNN
 from .unet import Configurable1DUNet
 from .denoiser_finetune import (
     UnsupervisedNoiseSuppressionLoss,
@@ -39,6 +40,7 @@ __all__ = [
     "denormalize_signal",
     "to_tensor",
     "ensure_dir",
+    "SignalDetectorCNN",
     "Configurable1DUNet",
     "UnsupervisedNoiseSuppressionLoss",
     "SyntheticDenoiserTrainer",

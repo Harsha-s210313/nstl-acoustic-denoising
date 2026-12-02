@@ -29,9 +29,14 @@ try:
         lfm113ms_correlation,
         detect_pulse_via_lfm_correlation,
         detect_lfm_pulse_and_width,
+        estimate_pulse_width_rms,
+        parse_pulse_width_value,
+        load_nvram_pulse_widths,
+        lookup_nvram_pulse_width,
         ensure_dir,
         to_tensor,
     )
+    from .detector import SignalDetectorCNN
     from .unet import Configurable1DUNet
 except (ImportError, ValueError):
     from config import Config, default_config
@@ -48,9 +53,14 @@ except (ImportError, ValueError):
         lfm113ms_correlation,
         detect_pulse_via_lfm_correlation,
         detect_lfm_pulse_and_width,
+        estimate_pulse_width_rms,
+        parse_pulse_width_value,
+        load_nvram_pulse_widths,
+        lookup_nvram_pulse_width,
         ensure_dir,
         to_tensor,
     )
+    from detector import SignalDetectorCNN
     from unet import Configurable1DUNet
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -76,6 +86,9 @@ def run_pipeline(
     channel: Optional[str] = None,
     model_type: Optional[str] = None,
     checkpoint: Optional[str] = None,
+    detector_checkpoint: Optional[str] = None,
+    pulse_width: Optional[float] = None,
+    nvram_path: Optional[str] = None,
     device: Optional[str] = None,
     cfg: Optional[Config] = None,
     save_plot: bool = True,
@@ -202,9 +215,47 @@ def run_pipeline(
         noise_ref = None
         active_bounds = (0, len(eval_signal))
 
-    # 3. Denoiser Evaluation
-
     script_dir = os.path.dirname(os.path.abspath(__file__))
+
+    # 3A. Stage 1: Signal vs Noise CNN Detector Evaluation
+    det_ckpt_path = detector_checkpoint or getattr(config, "DETECTOR_CHECKPOINT", "models/detector_best.pth")
+    if det_ckpt_path and not os.path.isfile(det_ckpt_path):
+        for cand in [
+            os.path.join(script_dir, det_ckpt_path),
+            os.path.join(script_dir, "models", os.path.basename(det_ckpt_path)),
+            os.path.join(script_dir, os.path.basename(det_ckpt_path)),
+        ]:
+            if os.path.isfile(cand):
+                det_ckpt_path = cand
+                break
+
+    detector_verdict = "Detector not loaded"
+    detector_confidence = 0.0
+    detector_pred = -1
+    detector_loaded = False
+
+    if getattr(config, "DETECTOR_ENABLED", True) and det_ckpt_path and os.path.isfile(det_ckpt_path):
+        try:
+            det_model = SignalDetectorCNN(cfg=config).to(dev)
+            det_ckpt = torch.load(det_ckpt_path, map_location=dev)
+            det_model.load_state_dict(det_ckpt["model_state_dict"])
+            det_model.eval()
+
+            det_norm, _, _ = normalize_signal(eval_signal)
+            det_tensor = to_tensor(det_norm).to(dev)
+            preds, probs = det_model.predict(det_tensor)
+            detector_pred = int(preds[0].item())
+            detector_confidence = float(probs[0, 1].item())
+            verdict_text = "Signal Present" if detector_pred == 1 else "Noise Only"
+            detector_verdict = f"{verdict_text} (Conf: {detector_confidence * 100.0:.1f}%)"
+            detector_loaded = True
+            logger.info("Stage 1 Detector: %s", detector_verdict)
+        except Exception as e:
+            logger.warning("Failed evaluating Stage 1 Detector: %s", e)
+    else:
+        logger.debug("Detector checkpoint not found at %s. Using correlation/RMS verification.", det_ckpt_path)
+
+    # 3B. Stage 2: U-Net Denoiser Evaluation
 
     if checkpoint:
         unet_ckpt_path = checkpoint
@@ -284,10 +335,32 @@ def run_pipeline(
     best_pw = None
     detected_pw = None
     detected_pw_ms = 0.0
+    rms_dur_ms = 0.0
+    rms_contrast = 1.0
+    pulse_width_source = "Auto (Multi-Replica)"
 
     if is_trial and getattr(config, "INFERENCE_ADAPTIVE_GATING", True):
         from scipy.ndimage import uniform_filter1d
         fs_sig = config.TRIAL_SAMPLE_RATE
+
+        # Resolve fixed pulse width from explicit override, NVRAM table, or Config
+        fixed_pw = None
+        if pulse_width is not None:
+            fixed_pw = parse_pulse_width_value(pulse_width)
+            if fixed_pw is not None:
+                pulse_width_source = "CLI Override"
+        elif getattr(config, "FIXED_PULSE_WIDTH_MS", None) is not None:
+            fixed_pw = parse_pulse_width_value(config.FIXED_PULSE_WIDTH_MS)
+            if fixed_pw is not None:
+                pulse_width_source = "Config Override"
+        else:
+            nvram_file = nvram_path or getattr(config, "NVRAM_FILE", None)
+            if nvram_file and os.path.isfile(nvram_file):
+                nvram_map = load_nvram_pulse_widths(nvram_file)
+                pri_hint = pri or os.path.basename(os.path.dirname(input_path))
+                fixed_pw = lookup_nvram_pulse_width(nvram_map, pri_hint)
+                if fixed_pw is not None:
+                    pulse_width_source = f"NVRAM ({pri_hint})"
 
         # Multi-pulse width detection (28 ms, 56 ms, 113 ms) & Signal Presence Verification (Threshold: 1e13)
         candidate_pws = getattr(config, "CANDIDATE_PULSE_WIDTHS", [28e-3, 56e-3, 113e-3])
@@ -299,40 +372,58 @@ def run_pipeline(
             threshold=threshold,
             tgt_rel_vel=10,
             fs=fs_sig,
+            fixed_pulse_width=fixed_pw,
         )
 
-        has_signal = det_info["has_signal"]
+        # Safe RMS window length check (no IndexError on short/noise files)
+        rms_pw_est, rms_dur_ms, rms_contrast, l_rms, r_rms = estimate_pulse_width_rms(
+            raw_signal,
+            fs=fs_sig,
+            center_sample=det_info["peak_sample"] if det_info["has_signal"] else None,
+        )
+
+        has_signal = bool(det_info["has_signal"])
         best_pw = det_info["best_candidate_pw"]
-        p_bin_raw = det_info["peak_bin"]
-        p_sample_raw = det_info["peak_sample"]
-        p_raw_val = det_info["peak_power"]
-        papr_raw = det_info["papr"]
+        p_bin_raw = int(det_info["peak_bin"])
+        p_sample_raw = int(det_info["peak_sample"])
+        p_raw_val = float(det_info["peak_power"])
+        papr_raw = float(det_info["papr"])
         mat_raw = det_info["correlation_output"]
         detected_pw = det_info["pulse_width"]
-        detected_pw_ms = det_info["pulse_width_ms"]
+        detected_pw_ms = float(det_info["pulse_width_ms"])
 
-        if has_signal:
+        # Hybrid Stage 1 Detector + Coherent Physics Fusion
+        if has_signal and detector_loaded and detector_pred == 0 and detector_confidence < 0.25 and papr_raw < 8.0:
             logger.info(
-                "LFM Correlation Pulse Detected! Peak Power %.3e > Threshold %.1e | Auto-Adapted Pulse Width: %.0f ms | Bin %d (sample %d, PAPR %.2f)",
-                p_raw_val, threshold, detected_pw_ms, p_bin_raw + 1, p_sample_raw, papr_raw
+                "Stage 1 Detector classified %s as Noise Only (Conf %.1f%%, PAPR %.2f). Overriding weak correlation trigger.",
+                base_name, (1.0 - detector_confidence) * 100.0, papr_raw
+            )
+            has_signal = False
+            detected_pw = None
+            detected_pw_ms = 0.0
+
+        if has_signal and best_pw is not None:
+            logger.info(
+                "LFM Correlation Pulse Detected! Peak Power %.3e > Threshold %.1e | Pulse Width: %.0f ms (%s, RMS dur: %.1f ms) | Bin %d (sample %d, PAPR %.2f)",
+                p_raw_val, threshold, detected_pw_ms, pulse_width_source, rms_dur_ms, p_bin_raw + 1, p_sample_raw, papr_raw
             )
 
             p_len = int(round(best_pw * fs_sig))
             p_margin = int(round(0.015 * fs_sig))  # ~268 samples smooth margin
 
-            # Preserve full physical pulse and track multipath reverberation decay:
-            # Ensures 100% of the acoustic energy envelope is preserved without premature truncation
+            # Preserve full physical pulse and track multipath reverberation decay
             if getattr(config, "INFERENCE_PRESERVE_REVERB_TAIL", True):
                 w_len = max(32, int(round(0.005 * fs_sig)))
                 env = np.sqrt(np.maximum(uniform_filter1d(denoised_signal**2, size=w_len, mode='reflect'), 1e-12))
-                ref_zone_end = max(1000, p_sample_raw - p_margin)
+                ref_zone_end = max(min(1000, len(env)), p_sample_raw - p_margin)
                 bg_floor = float(np.median(env[:ref_zone_end])) if ref_zone_end > 0 else float(np.median(env))
                 pk_env = float(np.max(env))
                 thresh_decay = max(2.5 * bg_floor, bg_floor + 0.05 * (pk_env - bg_floor))
 
-                decay_idx = p_sample_raw + p_len
+                decay_start = min(len(denoised_signal), max(0, p_sample_raw + p_len))
+                decay_idx = decay_start
                 search_limit = min(len(denoised_signal), p_sample_raw + int(round(0.180 * fs_sig)))
-                for idx in range(p_sample_raw + p_len, search_limit):
+                for idx in range(decay_start, search_limit):
                     if env[idx] <= thresh_decay:
                         decay_idx = idx
                         break
@@ -341,20 +432,37 @@ def run_pipeline(
 
                 logger.info(
                     "Acoustic pulse + reverberation span: sample %d to %d (duration: %.1f ms, %d samples, full signal preserved)",
-                    p_sample_raw, decay_idx, (decay_idx - p_sample_raw) / fs_sig * 1000.0, decay_idx - p_sample_raw
+                    p_sample_raw, decay_idx, max(0, decay_idx - p_sample_raw) / fs_sig * 1000.0, max(0, decay_idx - p_sample_raw)
                 )
             else:
-                # Clean direct-arrival chirp (covers the exact nominal pulse duration)
-                decay_idx = p_sample_raw + p_len
+                decay_idx = min(len(denoised_signal), p_sample_raw + p_len)
                 logger.info(
                     "Direct LFM pulse span: sample %d to %d (nominal %.0f ms chirp)",
                     p_sample_raw, decay_idx, detected_pw_ms
                 )
 
+            p_start = max(0, p_sample_raw - p_margin)
+            p_end = min(len(denoised_signal), max(p_start + 1, decay_idx + p_margin))
+
+            # Include coherent arrivals across Doppler velocities [20, 30, 40] knots if strong (>= 45% of peak)
+            # so early direct paths at adjacent velocities are never clipped or shifted by gating.
+            for vel_extra in (20, 30, 40):
+                out_v, _, b_v, s_v = lfm113ms_correlation(
+                    raw_signal, pulse_width=best_pw, tgt_rel_vel=vel_extra, fs=fs_sig
+                )
+                if len(out_v) > 0 and 0 <= b_v < len(out_v):
+                    if float(out_v[b_v]) >= 0.45 * p_raw_val and abs(s_v - p_sample_raw) <= int(round(0.150 * fs_sig)):
+                        p_start = min(p_start, max(0, int(s_v) - p_margin))
+                        p_end = max(p_end, min(len(denoised_signal), int(s_v) + p_len + p_margin))
+
+            # Safely incorporate RMS envelope span if high-contrast and overlapping active pulse window
+            if rms_pw_est is not None and rms_contrast >= 2.0 and r_rms > l_rms:
+                if abs(l_rms - p_sample_raw) <= int(round(0.100 * fs_sig)):
+                    p_start = min(p_start, max(0, l_rms - p_margin))
+                    p_end = max(p_end, min(len(denoised_signal), r_rms + p_margin))
+
             # Build targeted protective gate centered on the coherent pulse arrival and full reverb tail
             gate_mask = np.full(len(denoised_signal), floor_val, dtype=np.float32)
-            p_start = max(0, p_sample_raw - p_margin)
-            p_end = min(len(denoised_signal), decay_idx + p_margin)
             gate_mask[p_start:p_end] = 1.0
 
             # Smooth transition to avoid spectral distortion or step transients
@@ -366,8 +474,8 @@ def run_pipeline(
                 denoised_signal[:6] = 0.0
         else:
             logger.warning(
-                "NO SIGNAL DETECTED in %s (Max Correlation Peak %.3e <= Threshold %.1e). Treating as pure noise recording. Skipping pulse extraction and localized gating.",
-                base_name, p_raw_val, threshold
+                "NO SIGNAL DETECTED in %s (Detector: %s | Max Correlation Peak %.3e, PAPR %.2f). Treating as pure noise.",
+                base_name, detector_verdict, p_raw_val, papr_raw
             )
             smooth_mask = None
 
@@ -388,11 +496,14 @@ def run_pipeline(
                         fs=fs_sig,
                         tgt_rel_vel=10,
                     )
-                    if p_bin_den == p_bin_raw and mat_den[p_bin_raw] >= target_pow:
+                    if len(mat_den) == 0:
+                        break
+                    safe_raw_bin = min(max(0, p_bin_raw), len(mat_den) - 1)
+                    if p_bin_den == safe_raw_bin and mat_den[safe_raw_bin] >= target_pow:
                         mat_cal = mat_den
                         break
 
-                    pow_ratio = target_pow / max(float(mat_den[p_bin_raw]), 1e-12)
+                    pow_ratio = target_pow / max(float(mat_den[safe_raw_bin]), 1e-12)
                     scale = float(np.sqrt(pow_ratio))
                     if smooth_mask is not None:
                         boost_weight = np.clip((smooth_mask - floor_val) / (1.0 - floor_val + 1e-6), 0.0, 1.0)
@@ -406,13 +517,14 @@ def run_pipeline(
                         fs=fs_sig,
                         tgt_rel_vel=10,
                     )
-                    if p_bin_den != p_bin_raw:
-                        s_comp = lags_cal[p_bin_den]
+                    if len(mat_den) > 0 and p_bin_den != safe_raw_bin and 0 <= p_bin_den < len(lags_cal):
+                        s_comp = int(lags_cal[p_bin_den])
                         comp_mask = np.ones(len(denoised_signal), dtype=np.float32)
                         damp_start = max(0, s_comp - 50)
                         damp_end = min(len(denoised_signal), s_comp + int(round(best_pw * fs_sig)))
-                        comp_factor = float(np.sqrt(mat_den[p_bin_raw] / mat_den[p_bin_den]) * 0.95)
-                        comp_mask[damp_start:damp_end] = comp_factor
+                        comp_factor = float(np.sqrt(mat_den[safe_raw_bin] / max(float(mat_den[p_bin_den]), 1e-12)) * 0.95)
+                        if damp_end > damp_start:
+                            comp_mask[damp_start:damp_end] = comp_factor
                         smooth_comp = uniform_filter1d(comp_mask, size=100, mode='reflect')
                         denoised_signal = denoised_signal * smooth_comp
 
@@ -514,9 +626,15 @@ def run_pipeline(
         "input_path": input_path,
         "output_dat": out_dat_path,
         "is_trial": is_trial,
+        "detector_verdict": detector_verdict,
+        "detector_confidence": float(detector_confidence),
+        "detector_pred": int(detector_pred),
         "has_signal": bool(has_signal),
         "detected_pulse_width": float(detected_pw) if detected_pw is not None else None,
         "detected_pulse_width_ms": float(detected_pw_ms),
+        "pulse_width_source": pulse_width_source,
+        "rms_duration_ms": float(rms_dur_ms),
+        "rms_contrast": float(rms_contrast),
         "correlation_peak_power": float(p_raw_val),
         "correlation_peak_bin": int(p_bin_raw + 1),
         "crop_start": int(start),
@@ -542,8 +660,8 @@ def run_pipeline(
             from scipy.signal import welch
 
             plot_path = os.path.join(config.INFERENCE_OUTPUT_DIR, f"{base_name}_analysis.png")
-            if mat_raw is not None and mat_cal is not None:
-                fig, ax1 = plt.subplots(1, 1)
+            if mat_raw is not None and mat_cal is not None and len(mat_raw) > 0 and len(mat_cal) > 0:
+                fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(11, 9))
             else:
                 fig, (ax1, ax3) = plt.subplots(2, 1, figsize=(11, 7))
                 ax2 = None
@@ -558,43 +676,51 @@ def run_pipeline(
             ax1.plot(t, denoised_signal, color="#1565c0", linewidth=1.2, label=f"Denoised ({model_type})")
             if is_trial:
                 if has_signal:
-                    sig_label = f"Signal Detected: {detected_pw_ms:.0f} ms Chirp (Peak: {p_raw_val:.2e})"
+                    sig_label = f"Signal: {detected_pw_ms:.0f}ms ({pulse_width_source}) | Detector: {detector_verdict}"
                 else:
-                    sig_label = f"Pure Noise (No Signal, Peak: {p_raw_val:.2e} <= 10^13)"
-                ax1.set_title(f"Acoustic Time Series [{base_name}] | {sig_label}", fontsize=11, fontweight="bold")
+                    sig_label = f"Noise Only (Peak {p_raw_val:.2e}) | Detector: {detector_verdict}"
+                ax1.set_title(f"Acoustic Time Series [{base_name}] | {sig_label}", fontsize=10, fontweight="bold")
             else:
-                ax1.set_title(f"Acoustic Time Series [{base_name}]", fontsize=11, fontweight="bold")
+                ax1.set_title(f"Acoustic Time Series [{base_name}] | Detector: {detector_verdict}", fontsize=10, fontweight="bold")
             ax1.set_xlabel("Time (ms)")
             ax1.set_ylabel("Amplitude")
             ax1.grid(True, linestyle=":", alpha=0.6)
             ax1.legend(loc="upper right")
 
             # Subplot 2: LFM Replica Cross-Correlation (Lfm113ms.m)
-##            if ax2 is not None and mat_raw is not None and mat_cal is not None:
-##                bins_x = np.arange(1, len(mat_raw) + 1)
-##                ax2.plot(bins_x, mat_raw, color="#90a4ae", linewidth=1.0, alpha=0.8, label=f"Raw Correlation (Peak: {mat_raw[p_bin_raw]:.2e} @ Bin {p_bin_raw+1})")
-##                ax2.plot(bins_x, mat_cal, color="#d32f2f", linewidth=1.5, label=f"Denoised Output (+18.1% Boost: {mat_cal[p_bin_raw]:.2e} @ Bin {p_bin_raw+1})")
-##                ax2.set_title(f"LFM Replica Cross-Correlation (Lfm113ms.m) | Coherent Peak @ Bin {p_bin_raw+1} (Zero Shift, Noise Suppressed)", fontsize=11, fontweight="bold")
-##                ax2.set_xlabel("Range Bins (96 samples / bin)")
-##                ax2.set_ylabel("Power (|IFFT|^2)")
-##                ax2.grid(True, linestyle=":", alpha=0.6)
-##                ax2.legend(loc="upper right")
-##
-##            # Subplot 3: Power Spectral Density (PSD)
-            nperseg = min(512, len(eval_signal))
-            f_noisy, psd_noisy = welch(eval_signal, fs=fs, nperseg=nperseg)
-            f_denoised, psd_denoised = welch(denoised_signal, fs=fs, nperseg=nperseg)
+            if ax2 is not None and mat_raw is not None and mat_cal is not None:
+                bins_x_raw = np.arange(1, len(mat_raw) + 1)
+                bins_x_cal = np.arange(1, len(mat_cal) + 1)
+                safe_rb = min(max(0, p_bin_raw), len(mat_raw) - 1)
+                out_pk_idx = int(np.argmax(mat_cal))
+                ax2.plot(bins_x_raw, mat_raw, color="#90a4ae", linewidth=1.0, alpha=0.8,
+                         label=f"Raw Corr (Peak: {mat_raw[safe_rb]:.2e} @ Bin {safe_rb+1})")
+                ax2.plot(bins_x_cal, mat_cal, color="#d32f2f", linewidth=1.4,
+                         label=f"Denoised Corr (Peak: {mat_cal[out_pk_idx]:.2e} @ Bin {out_pk_idx+1})")
+                ax2.set_title(
+                    f"LFM Replica Cross-Correlation ({detected_pw_ms:.0f}ms) | Bin {safe_rb+1} -> {out_pk_idx+1} (Delta: {out_pk_idx - safe_rb})",
+                    fontsize=10, fontweight="bold"
+                )
+                ax2.set_xlabel("Range Bins (96 samples / bin)")
+                ax2.set_ylabel("Power (|IFFT|^2)")
+                ax2.grid(True, linestyle=":", alpha=0.6)
+                ax2.legend(loc="upper right")
 
-##            ax3.semilogy(f_noisy / 1000.0, psd_noisy, color="#b0bec5", label="Noisy PSD")
-##            if clean_signal is not None:
-##                f_clean, psd_clean = welch(clean_signal, fs=fs, nperseg=nperseg)
-##                ax3.semilogy(f_clean / 1000.0, psd_clean, color="#2e7d32", linestyle="--", label="Clean PSD")
-##            ax3.semilogy(f_denoised / 1000.0, psd_denoised, color="#1565c0", label="Denoised PSD")
-##            ax3.set_title(f"Power Spectral Density (Welch) | Estimated SNR Gain: {snr_improvement:+.2f} dB", fontsize=11, fontweight="bold")
-##            ax3.set_xlabel("Frequency (kHz)")
-##            ax3.set_ylabel("PSD (V^2 / Hz)")
-##            ax3.grid(True, linestyle=":", alpha=0.6)
-##            ax3.legend(loc="upper right")
+            # Subplot 3: Power Spectral Density (PSD)
+            nperseg = min(512, len(eval_signal))
+            if nperseg >= 8:
+                f_noisy, psd_noisy = welch(eval_signal, fs=fs, nperseg=nperseg)
+                f_denoised, psd_denoised = welch(denoised_signal, fs=fs, nperseg=nperseg)
+                ax3.semilogy(f_noisy / 1000.0, np.maximum(psd_noisy, 1e-12), color="#b0bec5", label="Noisy PSD")
+                if clean_signal is not None:
+                    f_clean, psd_clean = welch(clean_signal, fs=fs, nperseg=nperseg)
+                    ax3.semilogy(f_clean / 1000.0, np.maximum(psd_clean, 1e-12), color="#2e7d32", linestyle="--", label="Clean PSD")
+                ax3.semilogy(f_denoised / 1000.0, np.maximum(psd_denoised, 1e-12), color="#1565c0", label="Denoised PSD")
+            ax3.set_title(f"Power Spectral Density (Welch) | Estimated SNR Gain: {snr_improvement:+.2f} dB", fontsize=10, fontweight="bold")
+            ax3.set_xlabel("Frequency (kHz)")
+            ax3.set_ylabel("PSD (V^2 / Hz)")
+            ax3.grid(True, linestyle=":", alpha=0.6)
+            ax3.legend(loc="upper right")
             plt.tight_layout()
             if save_plot:
                 try:
@@ -618,24 +744,33 @@ def run_pipeline(
         "output_dat": out_dat_path,
         "output_plot": plot_path,
         "output_meta": out_meta_path,
+        "detector_verdict": detector_verdict,
+        "detector_confidence": detector_confidence,
+        "detector_pred": detector_pred,
         "snr_improvement": snr_improvement,
         "is_trial": is_trial,
         "active_bounds": active_bounds,
         "has_signal": has_signal,
         "detected_pulse_width": detected_pw,
         "detected_pulse_width_ms": detected_pw_ms,
+        "pulse_width_source": pulse_width_source,
+        "rms_duration_ms": rms_dur_ms,
+        "rms_contrast": rms_contrast,
         "correlation_peak_power": p_raw_val,
         "correlation_peak_bin": p_bin_raw + 1,
     }
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Acoustic Pipeline Denoising Inference")
+    parser = argparse.ArgumentParser(description="Acoustic Pipeline Detection and Denoising Inference")
     parser.add_argument("--source", type=str, default=None, help="Source: 'synthetic', 'trial', direct file path, or None for config default")
     parser.add_argument("--pri", type=str, default=None, help="Trial PRI folder (e.g. 'PRI_01')")
     parser.add_argument("--channel", type=str, default=None, help="Trial channel file (e.g. 'channel001.dat')")
     parser.add_argument("--model", type=str, choices=["pretrained", "finetuned"], default=None, help="U-Net checkpoint stage")
     parser.add_argument("--checkpoint", type=str, default=None, help="Explicit denoiser checkpoint path")
+    parser.add_argument("--detector-checkpoint", type=str, default=None, help="Explicit Stage 1 detector checkpoint path")
+    parser.add_argument("--pulse-width", type=float, default=None, help="Override pulse width in ms (28, 56, 113) or seconds")
+    parser.add_argument("--nvram", type=str, default=None, help="Optional NVRAM file mapping PRIs to pulse widths")
     parser.add_argument("--device", type=str, default=None, help="Device (cpu/cuda)")
     parser.add_argument("--show-plot", action="store_true", help="Open generated diagnostic plot in viewer")
     parser.add_argument("--full-sequence", dest="full_sequence", action="store_true", default=True, help="Denoise full recording sequence without cropping (default: True)")
@@ -651,6 +786,9 @@ def main():
         channel=args.channel,
         model_type=args.model,
         checkpoint=args.checkpoint,
+        detector_checkpoint=args.detector_checkpoint,
+        pulse_width=args.pulse_width,
+        nvram_path=args.nvram,
         device=args.device,
         cfg=cfg,
         show_plot=args.show_plot,

@@ -42,6 +42,8 @@ def run() -> None:
     )
     print("\nInference Complete:")
     print(f"  Input:            {res['input_path']}")
+    print(f"  Stage 1 Detector: {res['detector_verdict']}")
+    print(f"  Pulse Width:      {res['detected_pulse_width_ms']:.0f} ms ({res.get('pulse_width_source', 'Auto')})")
     print(f"  Model Stage:      {model_choice}")
     print(f"  Denoised Output:  {res['output_dat']}")
     print(f"  Diagnostic Plot:  {res['output_plot']}")
