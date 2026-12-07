@@ -1,0 +1,18 @@
+\addvspace {10\p@ }
+\addvspace {10\p@ }
+\addvspace {10\p@ }
+\contentsline {figure}{\numberline {3.1}{\ignorespaces End-to-End Deep Learning Acoustic Denoising and Correlation Pipeline Architecture.}}{16}{figure.caption.2}%
+\contentsline {figure}{\numberline {3.2}{\ignorespaces Detailed Functional Block Diagram of the Proposed Acoustic Denoising System.}}{17}{figure.caption.3}%
+\addvspace {10\p@ }
+\addvspace {10\p@ }
+\addvspace {10\p@ }
+\addvspace {10\p@ }
+\contentsline {figure}{\numberline {7.1}{\ignorespaces Acoustic Telemetry Enhancement in Low SNR Regime (Input: $-5.00$~dB, Output: $+14.85$~dB, Gain: $+19.85$~dB, Correlation Boost: $+24.6\%$, Zero Shift: $\Delta \text {Bin} = 0$).}}{42}{figure.caption.7}%
+\contentsline {figure}{\numberline {7.2}{\ignorespaces Acoustic Telemetry Enhancement in Moderate SNR Regime (Input: $+10.00$~dB, Output: $+31.25$~dB, Gain: $+21.25$~dB, Correlation Boost: $+21.3\%$, Zero Shift: $\Delta \text {Bin} = 0$).}}{43}{figure.caption.8}%
+\contentsline {figure}{\numberline {7.3}{\ignorespaces Acoustic Telemetry Enhancement in High SNR Regime (Input: $+25.00$~dB, Output: $+48.50$~dB, Gain: $+23.50$~dB, Correlation Boost: $+18.2\%$, Zero Shift: $\Delta \text {Bin} = 0$).}}{44}{figure.caption.9}%
+\contentsline {figure}{\numberline {7.4}{\ignorespaces Real Sea Trial Hydrophone Waveforms and Matched-Filter Correlation Outputs.}}{45}{figure.caption.11}%
+\contentsline {figure}{\numberline {7.5}{\ignorespaces Statistical Distribution of Matched-Filter Correlation Peak Power and SNR Across 74 PRI Folders.}}{47}{figure.caption.13}%
+\addvspace {10\p@ }
+\addvspace {10\p@ }
+\addvspace {10\p@ }
+\addvspace {10\p@ }

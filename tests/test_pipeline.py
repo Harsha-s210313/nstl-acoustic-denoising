@@ -28,13 +28,16 @@ try:
         estimate_pulse_width_rms,
         parse_pulse_width_value,
         load_nvram_pulse_widths,
+        load_pulse_width_excel,
         lookup_nvram_pulse_width,
+        auto_discover_pulse_width_excel,
         resolve_pri_pulse_width_consensus,
         to_tensor,
     )
     from nstl_acoustic.detector import SignalDetectorCNN
     from nstl_acoustic.unet import Configurable1DUNet
     from nstl_acoustic.batch_pri_correlation_analysis import run_batch_analysis
+    from nstl_acoustic.inference import run_pipeline
     from nstl_acoustic.denoiser_finetune import (
         UnsupervisedNoiseSuppressionLoss,
         TrialDataFineTuner,
@@ -56,13 +59,16 @@ except ModuleNotFoundError:
         estimate_pulse_width_rms,
         parse_pulse_width_value,
         load_nvram_pulse_widths,
+        load_pulse_width_excel,
         lookup_nvram_pulse_width,
+        auto_discover_pulse_width_excel,
         resolve_pri_pulse_width_consensus,
         to_tensor,
     )
     from detector import SignalDetectorCNN
     from unet import Configurable1DUNet
     from batch_pri_correlation_analysis import run_batch_analysis
+    from inference import run_pipeline
     from denoiser_finetune import (
         UnsupervisedNoiseSuppressionLoss,
         TrialDataFineTuner,
@@ -630,9 +636,87 @@ def test_nvram_parsing_and_batch_pri_consensus():
         assert res["total_files"] == 2
         for rec in res["channel_records"]:
             assert rec["detected_pulse_width"] == "56ms"
-            assert rec["pw_source"] == "NVRAM"
+            assert rec["pw_source"] == "Excel Sheet"
             assert rec["bin_shift"] == 0
             assert os.path.isfile(os.path.join(out_dir, "denoised_dat", "PRI_01", rec["channel_file"]))
+
+
+def test_two_column_excel_pulse_width_sheet_end_to_end():
+    """
+    Verify 2-column Excel (.xlsx) sheet (PRI Name, Pulse Width with header on top)
+    drives both run_batch_analysis and run_pipeline cleanly without any other
+    pulse-width guessing approach, across 28ms, 56ms, and 113ms.
+    """
+    openpyxl = pytest.importorskip("openpyxl")
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        data_root = os.path.join(tmp_dir, "pri_folders")
+        os.makedirs(data_root, exist_ok=True)
+        excel_file = os.path.join(data_root, "pri_schedule.xlsx")
+
+        # Create real 2-column Excel sheet with arbitrary column headers on row 1
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["Folder_Label", "Tx_Length"])  # Generic 2-column header
+        ws.append(["PRI_01", "28ms"])
+        ws.append(["PRI_02", 56])
+        ws.append(["PRI_03", "113 ms"])
+        ws.append([4.0, 56.0])  # Float integer cell formatting from Excel
+        wb.save(excel_file)
+        wb.close()
+
+        # Verify parser & auto-discovery
+        pw_map = load_pulse_width_excel(excel_file)
+        assert lookup_nvram_pulse_width(pw_map, "PRI_01") == 28e-3
+        assert lookup_nvram_pulse_width(pw_map, "PRI_02") == 56e-3
+        assert lookup_nvram_pulse_width(pw_map, "PRI_03") == 113e-3
+        assert lookup_nvram_pulse_width(pw_map, "PRI_04") == 56e-3
+        assert auto_discover_pulse_width_excel(data_root) == os.path.abspath(excel_file)
+
+        # Create PRI_01 (28ms), PRI_02 (56ms), PRI_03 (113ms) folders
+        fs = 1.0 / 56e-6
+        rng = np.random.RandomState(2026)
+        specs = [("PRI_01", 28e-3), ("PRI_02", 56e-3), ("PRI_03", 113e-3)]
+        for pri_name, true_pw in specs:
+            p_dir = os.path.join(data_root, pri_name)
+            os.makedirs(p_dir, exist_ok=True)
+            pts = 4096 if true_pw > 70e-3 else 2048
+            rep = lfm_replica_ge(true_pw, pts, 10, fs=fs)[:, 0]
+            N = int(np.floor(fs * true_pw / (1.0 + 10.0 / 1500.0)))
+            sig = rng.normal(0, 15, 19299).astype(np.float32)
+            sig[8600 : 8600 + N] += np.real(rep[:N]) * 200.0
+            save_dat_file(os.path.join(p_dir, "channel001.dat"), sig)
+
+        # 1. Batch run auto-using the Excel sheet
+        out_dir = os.path.join(tmp_dir, "batch_out")
+        res = run_batch_analysis(
+            data_dir=data_root,
+            output_dir=out_dir,
+            excel_path=excel_file,
+            save_denoised=True,
+        )
+        assert res["total_files"] == 3
+        expected_map = {"PRI_01": "28ms", "PRI_02": "56ms", "PRI_03": "113ms"}
+        for rec in res["channel_records"]:
+            assert rec["detected_pulse_width"] == expected_map[rec["pri_folder"]]
+            assert rec["pw_source"] == "Excel Sheet"
+            assert rec["bin_shift"] == 0
+
+        # 2. Single-file inference run_pipeline using the Excel sheet
+        cfg = Config(
+            INFERENCE_OUTPUT_DIR=os.path.join(tmp_dir, "inf_out"),
+            PULSE_WIDTH_EXCEL_PATH=excel_file,
+        )
+        inf_res = run_pipeline(
+            source=os.path.join(data_root, "PRI_03", "channel001.dat"),
+            excel_path=excel_file,
+            cfg=cfg,
+            save_plot=False,
+        )
+        assert inf_res["has_signal"] is True
+        assert inf_res["detected_pulse_width_ms"] == 113.0
+        assert "Excel Sheet" in inf_res["pulse_width_source"]
+
 
 
 

@@ -930,33 +930,35 @@ def parse_pulse_width_value(val: Any) -> Optional[float]:
 
 
 def _normalize_pri_key(name: str) -> str:
-    """Normalize PRI identifier (e.g., 'PRI_01', 'pri 1', '1' -> 'pri_1')."""
+    """Normalize PRI identifier (e.g., 'PRI_01', 'pri 1', '1', '1.0' -> 'pri_1')."""
     import re
     s = os.path.basename(str(name).strip().rstrip("/\\")).lower()
     m = re.search(r"pri[_\-\s]*0*(\d+)", s)
     if m:
         return f"pri_{int(m.group(1))}"
-    if s.isdigit():
-        return f"pri_{int(s)}"
+    m_num = re.fullmatch(r"0*(\d+)(?:\.0+)?", s)
+    if m_num:
+        return f"pri_{int(m_num.group(1))}"
     return re.sub(r"[^a-z0-9]+", "_", s).strip("_")
 
 
-def load_nvram_pulse_widths(nvram_path: Optional[str]) -> Dict[str, float]:
+def load_pulse_width_excel(excel_path: Optional[str]) -> Dict[str, float]:
     """
-    Load NVRAM metadata mapping PRI names/folders to actual transmitted pulse widths (in seconds).
-    Supports .csv, .tsv, .txt, .json, and .xlsx files.
+    Load a two-column Excel/CSV/TXT sheet mapping PRI folder names (col 1) to
+    transmitted pulse widths (col 2), with a header row on top.
+    Supports .xlsx, .xlsm, .xls, .csv, .tsv, .txt, and .json files.
     """
     mapping: Dict[str, float] = {}
-    if not nvram_path or not os.path.isfile(nvram_path):
+    if not excel_path or not os.path.isfile(excel_path):
         return mapping
 
-    ext = os.path.splitext(nvram_path)[1].lower()
+    ext = os.path.splitext(excel_path)[1].lower()
     rows: List[List[str]] = []
 
     try:
         if ext == ".json":
             import json
-            with open(nvram_path, "r", encoding="utf-8") as f:
+            with open(excel_path, "r", encoding="utf-8") as f:
                 obj = json.load(f)
             if isinstance(obj, dict):
                 for k, v in obj.items():
@@ -977,14 +979,30 @@ def load_nvram_pulse_widths(nvram_path: Optional[str]) -> Dict[str, float]:
 
         elif ext in (".xlsx", ".xlsm"):
             import openpyxl
-            wb = openpyxl.load_workbook(nvram_path, data_only=True, read_only=True)
-            for ws in wb.worksheets:
-                for row in ws.iter_rows(values_only=True):
-                    if row and any(c is not None for c in row):
-                        rows.append(["" if c is None else str(c).strip() for c in row])
+            wb = openpyxl.load_workbook(excel_path, data_only=True, read_only=True)
+            try:
+                for ws in wb.worksheets:
+                    for row in ws.iter_rows(values_only=True):
+                        if row and any(c is not None and str(c).strip() != "" for c in row):
+                            rows.append(["" if c is None else str(c).strip() for c in row])
+                    if rows:
+                        break  # Read the primary active sheet with PRI->PW columns
+            finally:
+                wb.close()
+        elif ext == ".xls":
+            try:
+                import pandas as pd
+                df = pd.read_excel(excel_path, header=None)
+                for _, r in df.iterrows():
+                    vals = ["" if (v is None or (isinstance(v, float) and np.isnan(v))) else str(v).strip() for v in r.tolist()]
+                    if any(vals):
+                        rows.append(vals)
+            except Exception as exc:
+                logger.warning("Failed reading legacy .xls file '%s': %s", excel_path, exc)
+                return mapping
         else:
             import csv
-            with open(nvram_path, "r", encoding="utf-8-sig", errors="replace") as f:
+            with open(excel_path, "r", encoding="utf-8-sig", errors="replace") as f:
                 sample = f.read(4096)
                 f.seek(0)
                 if "," in sample or "\t" in sample:
@@ -1000,24 +1018,28 @@ def load_nvram_pulse_widths(nvram_path: Optional[str]) -> Dict[str, float]:
                         if parts:
                             rows.append(parts)
     except Exception as e:
-        logger.warning("Failed parsing NVRAM file '%s': %s", nvram_path, e)
+        logger.warning("Failed parsing Pulse-Width Excel/table file '%s': %s", excel_path, e)
         return mapping
 
     if not rows:
         return mapping
 
-    # Identify PRI column & Pulse Width column if header exists
+    # Default for standard 2-column sheet: Col 0 = PRI Name, Col 1 = Pulse Width, Row 0 = Header
     pri_col = 0
     pw_col = 1 if len(rows[0]) > 1 else 0
     start_row = 0
 
     header_lower = [c.lower() for c in rows[0]]
-    has_header = any(
-        any(tok in h for tok in ("pri", "folder", "pulse", "pw", "width", "dur"))
+    # Row 0 is treated as a header if column pw_col does not already parse as a valid pulse width
+    # OR if any header token explicitly names a column.
+    row0_pw_valid = (len(rows[0]) > pw_col) and (parse_pulse_width_value(rows[0][pw_col]) is not None)
+    has_header_tokens = any(
+        any(tok in h for tok in ("pri", "folder", "name", "pulse", "pw", "width", "dur", "ms"))
         for h in header_lower
-    ) and parse_pulse_width_value(rows[0][pw_col] if pw_col < len(rows[0]) else None) is None
+    )
 
-    if has_header:
+    if (not row0_pw_valid) or has_header_tokens:
+        start_row = 1
         found_pri = False
         found_pw = False
         for idx, h in enumerate(header_lower):
@@ -1027,8 +1049,11 @@ def load_nvram_pulse_widths(nvram_path: Optional[str]) -> Dict[str, float]:
             elif not found_pw and any(tok in h for tok in ("pw", "pulse", "width", "dur")):
                 pw_col = idx
                 found_pw = True
-        start_row = 1
+        # Ensure pri_col and pw_col never collide on a 2-column sheet
+        if pri_col == pw_col and len(rows[0]) >= 2:
+            pri_col, pw_col = 0, 1
 
+    loaded_entries = 0
     for row in rows[start_row:]:
         if len(row) <= max(pri_col, pw_col):
             continue
@@ -1037,14 +1062,20 @@ def load_nvram_pulse_widths(nvram_path: Optional[str]) -> Dict[str, float]:
         if pri_raw and pw is not None:
             mapping[pri_raw.lower()] = pw
             mapping[_normalize_pri_key(pri_raw)] = pw
+            loaded_entries += 1
 
     if mapping:
-        logger.info("Loaded NVRAM pulse-width mappings for %d keys from %s", len(mapping) // 2 or len(mapping), nvram_path)
+        logger.info("Loaded Pulse-Width mappings for %d PRIs from %s", loaded_entries, excel_path)
     return mapping
 
 
+def load_nvram_pulse_widths(nvram_path: Optional[str]) -> Dict[str, float]:
+    """Backward-compatible alias for load_pulse_width_excel."""
+    return load_pulse_width_excel(nvram_path)
+
+
 def lookup_nvram_pulse_width(nvram_map: Optional[Dict[str, float]], pri_name: str) -> Optional[float]:
-    """Look up NVRAM pulse width for a PRI folder or path."""
+    """Look up Excel/NVRAM pulse width for a PRI folder or path."""
     if not nvram_map or not pri_name:
         return None
     raw_lower = pri_name.strip().lower()
@@ -1056,6 +1087,54 @@ def lookup_nvram_pulse_width(nvram_map: Optional[Dict[str, float]], pri_name: st
     norm_key = _normalize_pri_key(pri_name)
     if norm_key in nvram_map:
         return nvram_map[norm_key]
+    return None
+
+
+def auto_discover_pulse_width_excel(search_root: str) -> Optional[str]:
+    """
+    Auto-discover a user-supplied two-column Excel/CSV pulse-width sheet inside search_root
+    or its parent folder, ignoring generated output workbooks.
+    """
+    if not search_root or not os.path.exists(search_root):
+        return None
+    abs_root = os.path.abspath(search_root)
+    base_dir = abs_root if os.path.isdir(abs_root) else os.path.dirname(abs_root)
+    search_dirs = [base_dir, os.path.dirname(base_dir)]
+
+    excluded_prefixes = (
+        "pri_correlation_analysis",
+        "pri_correlation_all_channels",
+        "pri_correlation_folder_summary",
+    )
+    preferred_tokens = ("nvram", "pulse", "pw", "width", "pri_list", "metadata")
+    exts = (".xlsx", ".xlsm", ".xls", ".csv")
+
+    preferred_cands: List[str] = []
+    fallback_cands: List[str] = []
+
+    for d in search_dirs:
+        if not d or not os.path.isdir(d):
+            continue
+        try:
+            for fname in sorted(os.listdir(d)):
+                low = fname.lower()
+                if not low.endswith(exts) or low.startswith("~$"):
+                    continue
+                if any(low.startswith(pref) for pref in excluded_prefixes):
+                    continue
+                full_p = os.path.join(d, fname)
+                if not os.path.isfile(full_p):
+                    continue
+                if any(tok in low for tok in preferred_tokens):
+                    preferred_cands.append(full_p)
+                elif low.endswith((".xlsx", ".xlsm", ".xls")):
+                    fallback_cands.append(full_p)
+        except OSError:
+            continue
+
+    for cand in preferred_cands + fallback_cands:
+        if load_pulse_width_excel(cand):
+            return cand
     return None
 
 

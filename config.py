@@ -74,9 +74,10 @@ class Config:
     CORRELATION_PEAK_CALIBRATION: bool = True
     CORRELATION_PEAK_BOOST_TARGET: float = 1.181
     CORRELATION_PEAK_THRESHOLD: float = 1e13  # Minimum correlation peak power to consider signal present (>= 10^13)
-    AUTO_DETECT_PULSE_WIDTH: bool = True  # Automatically detect between 28ms, 56ms, 113ms
+    AUTO_DETECT_PULSE_WIDTH: bool = True  # Fallback auto-detection when no Excel sheet is provided
     CANDIDATE_PULSE_WIDTHS: List[float] = field(default_factory=lambda: [28e-3, 56e-3, 113e-3])
-    NVRAM_FILE: Optional[str] = None  # Optional NVRAM CSV/XLSX/TXT mapping PRI folders to true transmitted pulse widths
+    PULSE_WIDTH_EXCEL_PATH: Optional[str] = None  # Two-column Excel/CSV sheet (PRI Name, Pulse Width) with header row
+    NVRAM_FILE: Optional[str] = None  # Alias for PULSE_WIDTH_EXCEL_PATH
     FIXED_PULSE_WIDTH_MS: Optional[float] = None  # Optional explicit override (28.0, 56.0, or 113.0)
     DETECTOR_ENABLED: bool = True  # Stage 1 CNN signal vs noise classifier
 

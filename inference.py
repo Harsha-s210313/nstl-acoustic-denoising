@@ -32,7 +32,9 @@ try:
         estimate_pulse_width_rms,
         parse_pulse_width_value,
         load_nvram_pulse_widths,
+        load_pulse_width_excel,
         lookup_nvram_pulse_width,
+        auto_discover_pulse_width_excel,
         ensure_dir,
         to_tensor,
     )
@@ -56,7 +58,9 @@ except (ImportError, ValueError):
         estimate_pulse_width_rms,
         parse_pulse_width_value,
         load_nvram_pulse_widths,
+        load_pulse_width_excel,
         lookup_nvram_pulse_width,
+        auto_discover_pulse_width_excel,
         ensure_dir,
         to_tensor,
     )
@@ -89,6 +93,7 @@ def run_pipeline(
     detector_checkpoint: Optional[str] = None,
     pulse_width: Optional[float] = None,
     nvram_path: Optional[str] = None,
+    excel_path: Optional[str] = None,
     device: Optional[str] = None,
     cfg: Optional[Config] = None,
     save_plot: bool = True,
@@ -343,7 +348,7 @@ def run_pipeline(
         from scipy.ndimage import uniform_filter1d
         fs_sig = config.TRIAL_SAMPLE_RATE
 
-        # Resolve fixed pulse width from explicit override, NVRAM table, or Config
+        # Resolve fixed pulse width strictly from explicit override, Config, or 2-column Excel/NVRAM sheet
         fixed_pw = None
         if pulse_width is not None:
             fixed_pw = parse_pulse_width_value(pulse_width)
@@ -354,15 +359,27 @@ def run_pipeline(
             if fixed_pw is not None:
                 pulse_width_source = "Config Override"
         else:
-            nvram_file = nvram_path or getattr(config, "NVRAM_FILE", None)
-            if nvram_file and os.path.isfile(nvram_file):
-                nvram_map = load_nvram_pulse_widths(nvram_file)
+            pw_sheet = (
+                excel_path
+                or nvram_path
+                or getattr(config, "PULSE_WIDTH_EXCEL_PATH", None)
+                or getattr(config, "NVRAM_FILE", None)
+                or auto_discover_pulse_width_excel(input_path)
+            )
+            if pw_sheet and os.path.isfile(pw_sheet):
+                pw_map = load_pulse_width_excel(pw_sheet)
                 pri_hint = pri or os.path.basename(os.path.dirname(input_path))
-                fixed_pw = lookup_nvram_pulse_width(nvram_map, pri_hint)
+                fixed_pw = lookup_nvram_pulse_width(pw_map, pri_hint)
                 if fixed_pw is not None:
-                    pulse_width_source = f"NVRAM ({pri_hint})"
+                    pulse_width_source = f"Excel Sheet ({pri_hint})"
+                else:
+                    logger.warning(
+                        "PRI '%s' not found in Excel pulse-width sheet '%s'. Falling back to default/auto detection.",
+                        pri_hint, pw_sheet
+                    )
 
         # Multi-pulse width detection (28 ms, 56 ms, 113 ms) & Signal Presence Verification (Threshold: 1e13)
+        # When fixed_pw is supplied by the Excel sheet, NO other pulse-width discovery approach is used.
         candidate_pws = getattr(config, "CANDIDATE_PULSE_WIDTHS", [28e-3, 56e-3, 113e-3])
         threshold = getattr(config, "CORRELATION_PEAK_THRESHOLD", 1e13)
 
@@ -375,12 +392,15 @@ def run_pipeline(
             fixed_pulse_width=fixed_pw,
         )
 
-        # Safe RMS window length check (no IndexError on short/noise files)
-        rms_pw_est, rms_dur_ms, rms_contrast, l_rms, r_rms = estimate_pulse_width_rms(
-            raw_signal,
-            fs=fs_sig,
-            center_sample=det_info["peak_sample"] if det_info["has_signal"] else None,
-        )
+        # Purely diagnostic RMS duration measurement when not locked by Excel
+        if fixed_pw is None:
+            rms_pw_est, rms_dur_ms, rms_contrast, l_rms, r_rms = estimate_pulse_width_rms(
+                raw_signal,
+                fs=fs_sig,
+                center_sample=det_info["peak_sample"] if det_info["has_signal"] else None,
+            )
+        else:
+            rms_pw_est, rms_dur_ms, rms_contrast, l_rms, r_rms = fixed_pw, 0.0, 1.0, 0, 0
 
         has_signal = bool(det_info["has_signal"])
         best_pw = det_info["best_candidate_pw"]
@@ -770,7 +790,7 @@ def main():
     parser.add_argument("--checkpoint", type=str, default=None, help="Explicit denoiser checkpoint path")
     parser.add_argument("--detector-checkpoint", type=str, default=None, help="Explicit Stage 1 detector checkpoint path")
     parser.add_argument("--pulse-width", type=float, default=None, help="Override pulse width in ms (28, 56, 113) or seconds")
-    parser.add_argument("--nvram", type=str, default=None, help="Optional NVRAM file mapping PRIs to pulse widths")
+    parser.add_argument("--excel", "--nvram", dest="excel", type=str, default=None, help="Path to 2-column Excel/CSV sheet mapping PRI names to pulse widths")
     parser.add_argument("--device", type=str, default=None, help="Device (cpu/cuda)")
     parser.add_argument("--show-plot", action="store_true", help="Open generated diagnostic plot in viewer")
     parser.add_argument("--full-sequence", dest="full_sequence", action="store_true", default=True, help="Denoise full recording sequence without cropping (default: True)")
@@ -788,7 +808,7 @@ def main():
         checkpoint=args.checkpoint,
         detector_checkpoint=args.detector_checkpoint,
         pulse_width=args.pulse_width,
-        nvram_path=args.nvram,
+        excel_path=args.excel,
         device=args.device,
         cfg=cfg,
         show_plot=args.show_plot,

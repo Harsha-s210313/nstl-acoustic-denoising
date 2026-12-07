@@ -68,7 +68,9 @@ from utils import (
     estimate_pulse_width_rms,
     parse_pulse_width_value,
     load_nvram_pulse_widths,
+    load_pulse_width_excel,
     lookup_nvram_pulse_width,
+    auto_discover_pulse_width_excel,
     resolve_pri_pulse_width_consensus,
     apply_bandpass_filter,
     normalize_signal,
@@ -175,22 +177,8 @@ def resolve_detector_checkpoint(cfg: Config, explicit_path: Optional[str] = None
 
 
 def auto_discover_nvram_file(data_dir: str) -> Optional[str]:
-    """Look for any NVRAM pulse-width table inside data_dir or its parent folder."""
-    search_roots = [os.path.abspath(data_dir), os.path.dirname(os.path.abspath(data_dir))]
-    exts = (".csv", ".xlsx", ".xlsm", ".json", ".txt", ".tsv")
-    for root in search_roots:
-        if not os.path.isdir(root):
-            continue
-        try:
-            for fname in sorted(os.listdir(root)):
-                low = fname.lower()
-                if "nvram" in low and low.endswith(exts):
-                    cand = os.path.join(root, fname)
-                    if os.path.isfile(cand):
-                        return cand
-        except OSError:
-            pass
-    return None
+    """Auto-discover a 2-column Excel/CSV pulse-width sheet inside data_dir or its parent folder."""
+    return auto_discover_pulse_width_excel(data_dir)
 
 
 class BatchCorrelationAnalyzer:
@@ -1044,12 +1032,13 @@ def run_batch_analysis(
     save_denoised: bool = False,
     boost_target: float = 1.1810,
     nvram_path: Optional[str] = None,
+    excel_path: Optional[str] = None,
     pulse_width: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Main entry point for running the batch PRI correlation analysis.
-    Supports NVRAM PRI-level pulse width metadata and automatic PRI-wide coherent consensus
-    so all channels inside a PRI share the exact transmitted pulse width.
+    Uses a two-column Excel/CSV sheet (PRI Name, Pulse Width with header row)
+    to directly assign each PRI's exact transmitted pulse width without guessing.
     """
     start_time = time.time()
     logger.info("=" * 80)
@@ -1071,14 +1060,22 @@ def run_batch_analysis(
 
     logger.info("Discovered %d PRI folders containing %d total .dat channel files.", total_folders, total_files)
 
-    # Resolve NVRAM mapping or explicit CLI pulse width override
+    # Resolve two-column Excel pulse-width sheet or explicit CLI pulse width override
     explicit_pw = parse_pulse_width_value(pulse_width) if pulse_width is not None else None
-    resolved_nvram = nvram_path or getattr(default_config, "NVRAM_FILE", None) or auto_discover_nvram_file(data_dir)
-    nvram_map = load_nvram_pulse_widths(resolved_nvram) if resolved_nvram else {}
+    resolved_excel = (
+        excel_path
+        or nvram_path
+        or getattr(default_config, "PULSE_WIDTH_EXCEL_PATH", None)
+        or getattr(default_config, "NVRAM_FILE", None)
+        or auto_discover_pulse_width_excel(data_dir)
+    )
+    pw_map = load_pulse_width_excel(resolved_excel) if resolved_excel else {}
     if explicit_pw is not None:
         logger.info("Using explicit CLI pulse width override: %.0f ms across all PRIs.", explicit_pw * 1000.0)
-    elif nvram_map:
-        logger.info("Using NVRAM pulse-width table: %s (%d entries).", resolved_nvram, len(nvram_map))
+    elif pw_map:
+        logger.info("Using 2-column Excel pulse-width sheet: %s (%d keys loaded).", resolved_excel, len(pw_map))
+    elif resolved_excel:
+        logger.warning("Provided Excel sheet '%s' yielded no valid PRI->PulseWidth entries!", resolved_excel)
 
     # 2. Initialize Analyzer
     analyzer = BatchCorrelationAnalyzer(
@@ -1088,7 +1085,7 @@ def run_batch_analysis(
         boost_target=boost_target,
     )
 
-    # 3. Process every folder (Pass 1 PRI Consensus / NVRAM Lock -> Pass 2 Channel Processing)
+    # 3. Process every folder (Excel Pulse-Width Lookup > CLI Override > Fallback Consensus)
     channel_records: List[Dict[str, Any]] = []
     pri_summaries: List[Dict[str, Any]] = []
 
@@ -1099,21 +1096,23 @@ def run_batch_analysis(
         f_count = len(file_list)
         logger.info("[%d/%d] Processing PRI Folder '%s' (%d channels)...", pri_idx, total_folders, pri_name, f_count)
 
-        # Determine PRI-level pulse width (CLI Override > NVRAM Lookup > PRI Consensus Voting)
-        nvram_pw = lookup_nvram_pulse_width(nvram_map, pri_name)
+        # Determine PRI-level pulse width strictly from CLI override or Excel sheet when available
+        excel_pw = lookup_nvram_pulse_width(pw_map, pri_name)
         pri_pw: Optional[float] = None
-        pw_source = "PRI Consensus"
+        pw_source = "Excel Sheet"
         cached_scans: Dict[str, Dict[str, Any]] = {}
 
         if explicit_pw is not None:
             pri_pw = explicit_pw
             pw_source = "CLI Override"
-        elif nvram_pw is not None:
-            pri_pw = nvram_pw
-            pw_source = "NVRAM"
-            logger.info("  -> NVRAM locked pulse width for '%s': %.0f ms", pri_name, pri_pw * 1000.0)
+        elif excel_pw is not None:
+            pri_pw = excel_pw
+            pw_source = "Excel Sheet"
+            logger.info("  -> Excel Sheet matched '%s': Pulse Width = %.0f ms", pri_name, pri_pw * 1000.0)
         else:
-            # Pass 1: Scan all channels in PRI to reach unified coherent consensus pulse width
+            if pw_map:
+                logger.warning("  -> PRI '%s' not found in Excel sheet '%s'; falling back to consensus.", pri_name, resolved_excel)
+            # Fallback Pass 1 scan only when Excel sheet does not cover this PRI
             det_list: List[Dict[str, Any]] = []
             for file_path in file_list:
                 try:
@@ -1124,7 +1123,8 @@ def run_batch_analysis(
                     logger.debug("Pass 1 scan skipped on %s: %s", file_path, e)
             pri_pw = resolve_pri_pulse_width_consensus(det_list, analyzer.candidate_pws)
             if pri_pw is not None:
-                logger.info("  -> PRI Consensus pulse width for '%s': %.0f ms (across %d channels)", pri_name, pri_pw * 1000.0, len(det_list))
+                pw_source = "Fallback Consensus" if pw_map else "PRI Consensus"
+                logger.info("  -> %s pulse width for '%s': %.0f ms (across %d channels)", pw_source, pri_name, pri_pw * 1000.0, len(det_list))
             else:
                 pw_source = "Pure Noise PRI"
 
@@ -1230,7 +1230,7 @@ def main():
     parser.add_argument("--output_dir", type=str, default="batch_pri_results", help="Destination folder for Excel/CSV/Word reports")
     parser.add_argument("--model", type=str, default=None, help="Path to U-Net model weights (.pth)")
     parser.add_argument("--detector", type=str, default=None, help="Path to Stage 1 Detector model weights (.pth)")
-    parser.add_argument("--nvram", type=str, default=None, help="Path to NVRAM CSV/XLSX/TXT file listing true pulse width per PRI")
+    parser.add_argument("--excel", "--nvram", dest="excel", type=str, default=None, help="Path to 2-column Excel/CSV sheet (PRI Name, Pulse Width) with header")
     parser.add_argument("--pulse_width", type=float, default=None, help="Explicit pulse width override in ms (28, 56, or 113) for all PRIs")
     parser.add_argument("--device", type=str, default=None, help="Computation device ('cuda' or 'cpu')")
     parser.add_argument("--save_denoised", action="store_true", help="Save denoised .dat files to disk")
@@ -1238,6 +1238,8 @@ def main():
     args = parser.parse_args()
 
     data_dir = args.data_dir
+    excel_path = args.excel
+    interactive_mode = not bool(data_dir)
     if not data_dir:
         # Check common local / default locations
         candidate_roots = [
@@ -1258,12 +1260,22 @@ def main():
         print("  NSTL ACOUSTIC PIPELINE - BATCH PRI CORRELATION ANALYZER")
         print("=" * 70)
         prompt_msg = f"Enter path to PRI folders [press Enter for '{default_choice}']: " if default_choice else "Enter path to PRI folders: "
-        user_input = input(prompt_msg).strip()
+        user_input = input(prompt_msg).strip().strip('"').strip("'")
         data_dir = user_input if user_input else default_choice
 
     if not data_dir or not os.path.isdir(data_dir):
         print(f"\n[ERROR] Directory does not exist: {data_dir}")
         sys.exit(1)
+
+    if interactive_mode and not excel_path and args.pulse_width is None:
+        auto_xl = getattr(default_config, "PULSE_WIDTH_EXCEL_PATH", None) or getattr(default_config, "NVRAM_FILE", None) or auto_discover_pulse_width_excel(data_dir)
+        xl_prompt = (
+            f"Enter path to 2-column Pulse-Width Excel sheet [press Enter for '{auto_xl}']: "
+            if auto_xl
+            else "Enter path to 2-column Pulse-Width Excel sheet (.xlsx/.csv) [or Enter to skip]: "
+        )
+        user_xl = input(xl_prompt).strip().strip('"').strip("'")
+        excel_path = user_xl if user_xl else auto_xl
 
     run_batch_analysis(
         data_dir=data_dir,
@@ -1273,7 +1285,7 @@ def main():
         device=args.device,
         save_denoised=args.save_denoised,
         boost_target=args.boost_target,
-        nvram_path=args.nvram,
+        excel_path=excel_path,
         pulse_width=args.pulse_width,
     )
 

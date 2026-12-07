@@ -1,0 +1,90 @@
+\contentsline {chapter}{\numberline {1}Introduction}{1}{chapter.1}%
+\contentsline {section}{\numberline {1.1}Overview of Underwater Acoustic Communications and Telemetry}{1}{section.1.1}%
+\contentsline {section}{\numberline {1.2}Underwater Acoustic Channel Physics and Propagation Challenges}{1}{section.1.2}%
+\contentsline {section}{\numberline {1.3}Underwater Ambient Noise Characteristics and Clutter Regimes}{2}{section.1.3}%
+\contentsline {section}{\numberline {1.4}Linear Frequency Modulated (LFM) Chirp Pulses in Naval Telemetry}{3}{section.1.4}%
+\contentsline {section}{\numberline {1.5}Deep Learning in Underwater Acoustic Signal Processing}{4}{section.1.5}%
+\contentsline {section}{\numberline {1.6}Problem Identification and Failure Modes of Conventional Methods}{5}{section.1.6}%
+\contentsline {section}{\numberline {1.7}Motivation and Naval Defense Significance}{5}{section.1.7}%
+\contentsline {section}{\numberline {1.8}Scope of the Project}{6}{section.1.8}%
+\contentsline {section}{\numberline {1.9}Objectives and Key Performance Metrics}{6}{section.1.9}%
+\contentsline {section}{\numberline {1.10}Organization of the Report}{7}{section.1.10}%
+\contentsline {chapter}{\numberline {2}Literature Survey}{9}{chapter.2}%
+\contentsline {section}{\numberline {2.1}Classical Underwater Acoustic Noise Reduction Techniques}{9}{section.2.1}%
+\contentsline {section}{\numberline {2.2}Adaptive Filtering and Kalman Filtering in Acoustic Channels}{10}{section.2.2}%
+\contentsline {section}{\numberline {2.3}Wavelet Transform and Time-Frequency Denoising}{11}{section.2.3}%
+\contentsline {section}{\numberline {2.4}Matched Filtering and Pulse Compression Fundamentals}{11}{section.2.4}%
+\contentsline {section}{\numberline {2.5}Limitations of Matched Filtering in Reverberant Ocean Clutter}{12}{section.2.5}%
+\contentsline {section}{\numberline {2.6}Deep Learning in Speech, Audio, and Bioacoustics}{13}{section.2.6}%
+\contentsline {section}{\numberline {2.7}1D Convolutional Neural Networks and U-Net Architectures}{13}{section.2.7}%
+\contentsline {section}{\numberline {2.8}Self-Supervised and Physics-Guided Acoustic Learning}{14}{section.2.8}%
+\contentsline {section}{\numberline {2.9}Comprehensive Literature Survey Summary and Gap Analysis Matrix}{14}{section.2.9}%
+\contentsline {chapter}{\numberline {3}Proposed System Architecture}{16}{chapter.3}%
+\contentsline {section}{\numberline {3.1}Architectural Philosophy: Two-Stage Hybrid Learning Framework}{16}{section.3.1}%
+\contentsline {section}{\numberline {3.2}High-Level System Workflow and Block Diagram}{17}{section.3.2}%
+\contentsline {section}{\numberline {3.3}Stage 1: Physics-Based Acoustic Simulation Engine}{18}{section.3.3}%
+\contentsline {section}{\numberline {3.4}Stage 2A: Supervised Pretraining Engine}{19}{section.3.4}%
+\contentsline {section}{\numberline {3.5}Stage 2B: Unsupervised Domain Adaptation on Real Sea Trials}{20}{section.3.5}%
+\contentsline {section}{\numberline {3.6}Multi-Pulse Width Adaptive Doppler Replica Matching}{20}{section.3.6}%
+\contentsline {section}{\numberline {3.7}Zero-Phase Butterworth Bandpass Pre- and Post-Filtering}{21}{section.3.7}%
+\contentsline {section}{\numberline {3.8}Adaptive Reverberation Envelope Decay Tracking and Soft Gating}{21}{section.3.8}%
+\contentsline {section}{\numberline {3.9}Coherent Correlation Booster and Zero-Shift Phase Preserving Calibrator}{22}{section.3.9}%
+\contentsline {chapter}{\numberline {4}Theoretical and Mathematical Formulation}{24}{chapter.4}%
+\contentsline {section}{\numberline {4.1}Acoustic Wave Equation in Fluid Media and the Helmholtz Formulation}{24}{section.4.1}%
+\contentsline {section}{\numberline {4.2}Acoustic Transmission Loss and Environmental Ocean Attenuation}{25}{section.4.2}%
+\contentsline {section}{\numberline {4.3}Ocean Acoustic Multipath Channel Impulse Response}{25}{section.4.3}%
+\contentsline {section}{\numberline {4.4}Ambient Ocean Noise Modeling: Knudsen and Wenz Formulations}{26}{section.4.4}%
+\contentsline {section}{\numberline {4.5}Linear Frequency Modulated (LFM) Chirp Signal Formulation}{27}{section.4.5}%
+\contentsline {section}{\numberline {4.6}Doppler Dilation and Platform Kinematics}{27}{section.4.6}%
+\contentsline {section}{\numberline {4.7}Woodward Ambiguity Function and Matched-Filter Optimality}{28}{section.4.7}%
+\contentsline {section}{\numberline {4.8}Bandpass Sampling Theory and Baseband Spectral Aliasing}{29}{section.4.8}%
+\contentsline {section}{\numberline {4.9}1D U-Net Forward Propagation, Receptive Field, and Skip Connections}{30}{section.4.9}%
+\contentsline {section}{\numberline {4.10}Multi-Domain Composite Loss Function Formulation}{31}{section.4.10}%
+\contentsline {chapter}{\numberline {5}System Requirements and Specifications}{33}{chapter.5}%
+\contentsline {section}{\numberline {5.1}Defense Environment Hardware Infrastructure}{33}{section.5.1}%
+\contentsline {section}{\numberline {5.2}Computing Workstation and GPU Hardware Setup}{33}{section.5.2}%
+\contentsline {section}{\numberline {5.3}Software Platform, Compilers, and Environment Dependencies}{34}{section.5.3}%
+\contentsline {section}{\numberline {5.4}Sea Trial Raw Hydrophone Data Format and Parsing Specifications}{34}{section.5.4}%
+\contentsline {section}{\numberline {5.5}Defense Air-Gap Operational Security Protocols}{35}{section.5.5}%
+\contentsline {chapter}{\numberline {6}Design and Detailed Implementation}{36}{chapter.6}%
+\contentsline {section}{\numberline {6.1}End-to-End Implementation Workflow}{36}{section.6.1}%
+\contentsline {section}{\numberline {6.2}Configurable 1D U-Net Layer-by-Layer Architectural Breakdown}{36}{section.6.2}%
+\contentsline {section}{\numberline {6.3}Algorithmic Pseudocode Implementations}{37}{section.6.3}%
+\contentsline {chapter}{\numberline {7}Results and Experimental Analysis}{40}{chapter.7}%
+\contentsline {section}{\numberline {7.1}Experimental Testbed and Dataset Partitioning}{40}{section.7.1}%
+\contentsline {section}{\numberline {7.2}Pretraining Convergence and Loss Trajectories}{40}{section.7.2}%
+\contentsline {section}{\numberline {7.3}Multi-SNR Denoising Benchmark Evaluation}{41}{section.7.3}%
+\contentsline {subsection}{\numberline {7.3.1}Low SNR Regime Performance Analysis (Input SNR: --5.0 dB)}{41}{subsection.7.3.1}%
+\contentsline {subsection}{\numberline {7.3.2}Moderate SNR Regime Performance Analysis (Input SNR: +10.0 dB)}{43}{subsection.7.3.2}%
+\contentsline {subsection}{\numberline {7.3.3}High SNR Regime Performance Analysis (Input SNR: +25.0 dB)}{44}{subsection.7.3.3}%
+\contentsline {subsection}{\numberline {7.3.4}Comparative Performance Summary Across Noise Regimes}{44}{subsection.7.3.4}%
+\contentsline {section}{\numberline {7.4}Sea Trial Telemetry Evaluation Across Operational Channels}{45}{section.7.4}%
+\contentsline {section}{\numberline {7.5}Strict Zero Range-Bin Shift Verification ($\Delta \text {Bin} = 0$)}{46}{section.7.5}%
+\contentsline {section}{\numberline {7.6}Automatic Pulse Width Identification Accuracy}{46}{section.7.6}%
+\contentsline {section}{\numberline {7.7}Batch PRI Folder Statistical Distribution}{47}{section.7.7}%
+\contentsline {section}{\numberline {7.8}Computational Execution Latency Benchmarking}{47}{section.7.8}%
+\contentsline {chapter}{\numberline {8}Constraints and Design Challenges}{49}{chapter.8}%
+\contentsline {section}{\numberline {8.1}Non-Stationary Hydroacoustic Clutter and Snapping Shrimp Transients}{49}{section.8.1}%
+\contentsline {section}{\numberline {8.2}Strict Defense Air-Gap Operational Constraints}{49}{section.8.2}%
+\contentsline {section}{\numberline {8.3}Phase Coherence Preservation and Doppler Sensitivity}{50}{section.8.3}%
+\contentsline {section}{\numberline {8.4}Edge Computational Resource Constraints on Field Laptops}{50}{section.8.4}%
+\contentsline {section}{\numberline {8.5}Transducer Calibration Mismatch and Acoustic Non-Linearities}{50}{section.8.5}%
+\contentsline {section}{\numberline {8.6}The Unlabeled Sea Trial Ground-Truth Dilemma}{51}{section.8.6}%
+\contentsline {chapter}{\numberline {9}Standards and Protocols Followed}{52}{chapter.9}%
+\contentsline {section}{\numberline {9.1}Military and Defense Acoustic Telemetry Standards}{52}{section.9.1}%
+\contentsline {section}{\numberline {9.2}IEEE Standards for Digital Signal Processing and Floating-Point Computation}{52}{section.9.2}%
+\contentsline {section}{\numberline {9.3}Software Quality, Modularity, and Reproducibility Standards}{53}{section.9.3}%
+\contentsline {section}{\numberline {9.4}Defense Data Sanitization and Cryptographic Integrity Verification}{53}{section.9.4}%
+\contentsline {section}{\numberline {9.5}Unit Testing and Continuous Quality Assurance Protocols}{54}{section.9.5}%
+\contentsline {chapter}{\numberline {10}Engineering Trade-Offs}{55}{chapter.10}%
+\contentsline {section}{\numberline {10.1}Convolutional Kernel Size versus Temporal Receptive Field}{55}{section.10.1}%
+\contentsline {section}{\numberline {10.2}Model Depth and Channel Capacity versus Edge Inference Latency}{55}{section.10.2}%
+\contentsline {section}{\numberline {10.3}2048-Point versus 4096-Point FFT for Multi-Pulse Correlation}{56}{section.10.3}%
+\contentsline {section}{\numberline {10.4}Hard Rectangular Gating versus Adaptive Soft Envelope Decay Tracking}{57}{section.10.4}%
+\contentsline {section}{\numberline {10.5}Supervised Synthetic Training versus In-Situ Unsupervised Adaptation}{57}{section.10.5}%
+\contentsline {section}{\numberline {10.6}Time-Domain End-to-End Processing versus Time-Frequency Masking}{58}{section.10.6}%
+\contentsline {chapter}{\numberline {11}Conclusion and Future Scope}{59}{chapter.11}%
+\contentsline {section}{\numberline {11.1}Summary of Major Project Contributions}{59}{section.11.1}%
+\contentsline {section}{\numberline {11.2}Naval Defense Milestones Achieved}{60}{section.11.2}%
+\contentsline {section}{\numberline {11.3}Future Research Scope and Technology Roadmap}{60}{section.11.3}%
+\contentsline {chapter}{REFERENCES}{62}{chapter*.15}%
