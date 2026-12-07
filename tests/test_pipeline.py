@@ -718,6 +718,47 @@ def test_two_column_excel_pulse_width_sheet_end_to_end():
         assert "Excel Sheet" in inf_res["pulse_width_source"]
 
 
+def test_inference_batch_parity_and_max_amplification():
+    """Verify 100% parameter parity between run_pipeline and BatchCorrelationAnalyzer with zero bin shift and safe max amplification."""
+    from inference import run_pipeline
+    from batch_pri_correlation_analysis import BatchCorrelationAnalyzer
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        pri_dir = os.path.join(tmp_dir, "PRI_01")
+        os.makedirs(pri_dir, exist_ok=True)
+        dat_path = os.path.join(pri_dir, "channel001.dat")
+
+        fs = 1.0 / 56e-6
+        rng = np.random.RandomState(42)
+        rep = lfm_replica_ge(56e-3, 2048, 10, fs=fs)[:, 0]
+        N = int(np.floor(fs * 56e-3 / (1.0 + 10.0 / 1500.0)))
+        sig = rng.normal(0, 15, 19299).astype(np.float32)
+        sig[7500 : 7500 + N] += np.real(rep[:N]) * 250.0
+        save_dat_file(dat_path, sig)
+
+        cfg = Config(INFERENCE_OUTPUT_DIR=os.path.join(tmp_dir, "inf_out"))
+        inf_res = run_pipeline(source=dat_path, pulse_width=56e-3, cfg=cfg, save_plot=False)
+        analyzer = BatchCorrelationAnalyzer(cfg=cfg)
+        batch_res = analyzer.process_channel_file(dat_path, pri_name="PRI_01", fixed_pw=56e-3, pw_source="CLI Override")
+
+        assert inf_res["has_signal"] is True and batch_res["has_signal"] is True
+        assert inf_res["bin_shift"] == 0 and batch_res["bin_shift"] == 0
+        assert inf_res["peak_ratio"] > 2.0
+        for key in (
+            "raw_peak_power",
+            "raw_peak_bin",
+            "den_peak_power",
+            "den_peak_bin",
+            "bin_shift",
+            "peak_ratio",
+            "boost_db",
+            "snr_in_db",
+            "snr_out_db",
+            "snr_gain_db",
+        ):
+            assert inf_res[key] == batch_res[key], f"Mismatch on {key}: {inf_res[key]} != {batch_res[key]}"
+
+
 
 
 

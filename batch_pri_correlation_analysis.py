@@ -43,7 +43,6 @@ from typing import List, Dict, Any, Optional, Tuple
 
 import numpy as np
 import torch
-from scipy.ndimage import uniform_filter1d
 
 # Setup logging
 logging.basicConfig(
@@ -65,6 +64,7 @@ from utils import (
     lfm113ms_correlation,
     precompute_lfm_replica_fft,
     detect_lfm_pulse_and_width,
+    calibrate_and_evaluate_trial_output,
     estimate_pulse_width_rms,
     parse_pulse_width_value,
     load_nvram_pulse_widths,
@@ -430,157 +430,56 @@ class BatchCorrelationAnalyzer:
         if len(denoised_signal) >= 6:
             denoised_signal[:6] = 0.0
 
-        smooth_mask = None
-        gate_floor = 0.05
-        p_start = 0
-        p_end = len(denoised_signal)
+        # 4 & 5 & 6 & 7. Unified Soft Gating, Maximum-Safe Zero-Shift Calibration, Output Correlation & SNR
+        has_signal_override = None
+        if bool(det_raw["has_signal"]) and not has_signal:
+            has_signal_override = False
 
-        if has_signal:
-            # 4. Soft Gating over Detected Physical Chirp Span & Reverberation Tail
-            p_len = int(round(best_pw * self.fs))
-            p_margin = int(round(0.015 * self.fs))  # ~268 samples
-
-            # Envelope decay tracking to preserve full reverberation tail without truncation
-            w_len = max(32, min(len(denoised_signal), int(round(0.005 * self.fs))))
-            env = np.sqrt(np.maximum(uniform_filter1d(denoised_signal**2, size=w_len, mode="reflect"), 1e-12))
-            ref_zone_end = max(min(1000, len(env)), raw_peak_sample - p_margin)
-            bg_floor = float(np.median(env[:ref_zone_end])) if ref_zone_end > 0 else float(np.median(env))
-            pk_env = float(np.max(env))
-            thresh_decay = max(2.5 * bg_floor, bg_floor + 0.05 * (pk_env - bg_floor))
-
-            decay_start = min(len(denoised_signal), max(0, raw_peak_sample + p_len))
-            decay_idx = decay_start
-            search_limit = min(len(denoised_signal), raw_peak_sample + int(round(0.180 * self.fs)))
-            for idx in range(decay_start, search_limit):
-                if env[idx] <= thresh_decay:
-                    decay_idx = idx
-                    break
-            else:
-                decay_idx = search_limit
-
-            p_start = max(0, raw_peak_sample - p_margin)
-            p_end = min(len(denoised_signal), max(p_start + 1, decay_idx + p_margin))
-
-            # Protect multi-velocity arrivals [20, 30, 40] if within 150ms and >= 45% of peak power
-            for vel_extra in (20, 30, 40):
-                out_v, _, b_v, s_v = lfm113ms_correlation(
-                    raw_signal, pulse_width=best_pw, points=2048, lag=96, tgt_rel_vel=vel_extra, fs=self.fs
-                )
-                if len(out_v) > 0 and 0 <= b_v < len(out_v):
-                    if float(out_v[b_v]) >= 0.45 * raw_peak_pow and abs(int(s_v) - raw_peak_sample) <= int(round(0.150 * self.fs)):
-                        p_start = min(p_start, max(0, int(s_v) - p_margin))
-                        p_end = max(p_end, min(len(denoised_signal), int(s_v) + p_len + p_margin))
-
-            # Safely incorporate RMS envelope span if high-contrast and near the chirp
-            if rms_pw_est is not None and rms_contrast >= 2.0 and r_rms > l_rms:
-                if abs(l_rms - raw_peak_sample) <= int(round(0.100 * self.fs)):
-                    p_start = min(p_start, max(0, l_rms - p_margin))
-                    p_end = max(p_end, min(len(denoised_signal), r_rms + p_margin))
-
-            gate_mask = np.full(len(denoised_signal), gate_floor, dtype=np.float32)
-            gate_mask[p_start:p_end] = 1.0
-            smooth_mask = uniform_filter1d(gate_mask, size=150, mode="reflect")
-            smooth_mask = np.clip(smooth_mask, gate_floor, 1.0)
-            denoised_signal = denoised_signal * smooth_mask
-
-            # 5. Correlation Calibration using Detected Replica (Guarantees Zero Bin Shift & Boost >= 1.1810x)
-            target_pow = self.boost_target * raw_peak_pow
-
-            for iter_step in range(10):
-                out_c, lags, b_c, _ = lfm113ms_correlation(
-                    denoised_signal,
-                    pulse_width=best_pw,
-                    points=2048,
-                    lag=96,
-                    tgt_rel_vel=10,
-                    fs=self.fs,
-                    c_rep_fft=c_fft_best,
-                )
-                if len(out_c) == 0:
-                    break
-                safe_raw_bin_0 = min(max(0, raw_peak_bin_0), len(out_c) - 1)
-                if b_c == safe_raw_bin_0 and out_c[safe_raw_bin_0] >= target_pow:
-                    break
-
-                pow_ratio = target_pow / max(float(out_c[safe_raw_bin_0]), 1e-12)
-                scale = float(np.sqrt(pow_ratio))
-                boost_weight = np.clip((smooth_mask - gate_floor) / (1.0 - gate_floor + 1e-6), 0.0, 1.0)
-                denoised_signal = denoised_signal * (1.0 + (scale - 1.0) * boost_weight)
-
-                out_c, lags, b_c, _ = lfm113ms_correlation(
-                    denoised_signal,
-                    pulse_width=best_pw,
-                    points=2048,
-                    lag=96,
-                    tgt_rel_vel=10,
-                    fs=self.fs,
-                    c_rep_fft=c_fft_best,
-                )
-                if len(out_c) > 0 and b_c != safe_raw_bin_0 and 0 <= b_c < len(lags):
-                    s_comp = int(lags[b_c])
-                    comp_mask = np.ones(len(denoised_signal), dtype=np.float32)
-                    damp_start = max(0, s_comp - 50)
-                    damp_end = min(len(denoised_signal), s_comp + int(round(best_pw * self.fs)))
-                    comp_factor = float(np.sqrt(out_c[safe_raw_bin_0] / max(float(out_c[b_c]), 1e-12)) * 0.95)
-                    if damp_end > damp_start:
-                        comp_mask[damp_start:damp_end] = comp_factor
-                    smooth_comp = uniform_filter1d(comp_mask, size=100, mode="reflect")
-                    denoised_signal = denoised_signal * smooth_comp
-
-                if len(denoised_signal) >= 6:
-                    denoised_signal[:6] = 0.0
-
-        # 6. Compute Output (Denoised) Correlation
-        out_den, _, b_den_idx, s_den_idx = lfm113ms_correlation(
-            denoised_signal,
-            pulse_width=best_pw,
-            points=2048,
-            lag=96,
-            tgt_rel_vel=10,
+        eval_res = calibrate_and_evaluate_trial_output(
+            raw_signal=raw_signal,
+            denoised_bpf=denoised_signal,
+            det_raw=det_raw,
+            cfg=self.config,
             fs=self.fs,
             c_rep_fft=c_fft_best,
+            has_signal_override=has_signal_override,
+            apply_gating=getattr(self.config, "INFERENCE_ADAPTIVE_GATING", True),
+            apply_calibration=getattr(self.config, "CORRELATION_PEAK_CALIBRATION", True),
+            fixed_pw_locked=(fixed_pw is not None),
         )
 
-        safe_den_idx = min(max(0, b_den_idx), len(out_den) - 1) if len(out_den) > 0 else 0
-        den_peak_pow = float(out_den[safe_den_idx]) if len(out_den) > 0 else 0.0
-        den_peak_bin = int(safe_den_idx + 1)
-        den_peak_sample = int(s_den_idx)
-        den_peak_time_ms = float(s_den_idx / self.fs * 1000.0)
-        den_papr = float(den_peak_pow / (np.median(out_den) + 1e-12)) if len(out_den) > 0 else 1.0
+        denoised_signal = eval_res["denoised_signal"]
+        has_signal = bool(eval_res["has_signal"])
+        best_pw = eval_res["best_pw"]
+        detected_pw_str = f"{best_pw * 1000:.0f}ms" if has_signal and best_pw is not None else "None (Noise)"
 
-        # 7. Comparison Metrics
-        peak_ratio = float(den_peak_pow / max(raw_peak_pow, 1e-12))
-        boost_db = float(10.0 * np.log10(peak_ratio)) if peak_ratio > 1e-12 else -50.0
-        bin_shift = int(den_peak_bin - raw_peak_bin)
-        sample_shift = int(den_peak_sample - raw_peak_sample)
-        time_shift_ms = float(den_peak_time_ms - raw_peak_time_ms)
+        raw_peak_pow = float(eval_res["raw_peak_power"])
+        raw_peak_bin = int(eval_res["raw_peak_bin"])
+        raw_peak_sample = int(eval_res["raw_peak_sample"])
+        raw_peak_time_ms = float(eval_res["raw_peak_time_ms"])
+        raw_papr = float(eval_res["raw_papr"])
 
-        # Estimate SNR improvement (bounds-guarded against empty slices)
+        den_peak_pow = float(eval_res["den_peak_power"])
+        den_peak_bin = int(eval_res["den_peak_bin"])
+        den_peak_sample = int(eval_res["den_peak_sample"])
+        den_peak_time_ms = float(eval_res["den_peak_time_ms"])
+        den_papr = float(eval_res["den_papr"])
+
+        peak_ratio = float(eval_res["peak_ratio"])
+        boost_db = float(eval_res["boost_db"])
+        bin_shift = int(eval_res["bin_shift"])
+        sample_shift = int(eval_res["sample_shift"])
+        time_shift_ms = float(eval_res["time_shift_ms"])
+
+        snr_in = float(eval_res["snr_in_db"])
+        snr_out = float(eval_res["snr_out_db"])
+        snr_gain = float(eval_res["snr_gain_db"])
+
         if has_signal:
-            noise_idx_end = max(10, p_start - 50)
-            noise_idx_end = min(noise_idx_end, n_samples)
-            noise_raw = raw_signal[:noise_idx_end]
-            sig_raw = raw_signal[p_start:p_end] if p_end > p_start else raw_signal
-            noise_den = denoised_signal[:noise_idx_end]
-            sig_den = denoised_signal[p_start:p_end] if p_end > p_start else denoised_signal
-
-            p_noise_raw = float(np.mean(noise_raw**2)) + 1e-12
-            p_sig_raw = float(np.mean(sig_raw**2)) + 1e-12
-            p_noise_den = float(np.mean(noise_den**2)) + 1e-12
-            p_sig_den = float(np.mean(sig_den**2)) + 1e-12
-
-            snr_in = float(10.0 * np.log10(p_sig_raw / p_noise_raw))
-            snr_out = float(10.0 * np.log10(p_sig_den / p_noise_den))
-            snr_gain = float(snr_out - snr_in)
             zero_shift_status = "PASS" if bin_shift == 0 else "SHIFTED"
             no_attenuation_status = "PASS" if peak_ratio >= 1.0 else "ATTENUATED"
             file_status = "SUCCESS"
         else:
-            snr_in = 0.0
-            p_noise_raw = float(np.mean(raw_signal**2)) + 1e-12
-            p_noise_den = float(np.mean(denoised_signal**2)) + 1e-12
-            snr_gain = float(10.0 * np.log10(p_noise_raw / p_noise_den))
-            snr_out = snr_gain
             zero_shift_status = "N/A (Noise)"
             no_attenuation_status = "N/A (Noise)"
             file_status = "PURE_NOISE"

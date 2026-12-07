@@ -1186,3 +1186,311 @@ def resolve_pri_pulse_width_consensus(
 
     return max(votes, key=lambda k: votes[k])
 
+
+def compute_trial_snr_metrics(
+    raw_signal: np.ndarray,
+    denoised_signal: np.ndarray,
+    has_signal: bool = True,
+    p_start: int = 0,
+    p_end: Optional[int] = None,
+) -> Tuple[float, float, float]:
+    """
+    Unified SNR computation shared by inference.py and batch_pri_correlation_analysis.py
+    so both produce 100% identical SNR In, SNR Out, and SNR Gain metrics.
+    """
+    n_smp = len(raw_signal)
+    if n_smp == 0:
+        return 0.0, 0.0, 0.0
+    if p_end is None:
+        p_end = n_smp
+
+    start_off = 6 if n_smp > 100 else 0
+
+    if not has_signal:
+        r_slice = raw_signal[start_off:]
+        d_slice = denoised_signal[start_off:]
+        p_noise_raw = float(np.mean(r_slice ** 2)) + 1e-12
+        p_noise_den = float(np.mean(d_slice ** 2)) + 1e-12
+        snr_gain = float(10.0 * np.log10(p_noise_raw / p_noise_den))
+        return 0.0, snr_gain, snr_gain
+
+    # Find quietest background reference segment outside leading zero padding
+    if n_smp > 4000:
+        w_q = min(3000, max(500, n_smp // 3))
+        sub_vars = []
+        sub_starts = list(range(start_off, max(start_off + 1, n_smp - w_q), 500))
+        for i in sub_starts:
+            sub_vars.append(float(np.var(raw_signal[i : i + w_q])))
+        q_start = sub_starts[int(np.argmin(sub_vars))] if sub_vars else start_off
+        q_end = min(n_smp, q_start + w_q)
+        p_noise_raw = float(np.mean(raw_signal[q_start:q_end] ** 2)) + 1e-12
+        p_noise_den = float(np.mean(denoised_signal[q_start:q_end] ** 2)) + 1e-12
+    else:
+        n_end = max(start_off + 10, min(n_smp, p_start - 50))
+        p_noise_raw = float(np.mean(raw_signal[start_off:n_end] ** 2)) + 1e-12
+        p_noise_den = float(np.mean(denoised_signal[start_off:n_end] ** 2)) + 1e-12
+
+    s_a = max(0, min(p_start, n_smp - 1))
+    s_b = max(s_a + 1, min(p_end, n_smp))
+    p_sig_raw = float(np.mean(raw_signal[s_a:s_b] ** 2)) + 1e-12
+    p_sig_den = float(np.mean(denoised_signal[s_a:s_b] ** 2)) + 1e-12
+
+    snr_in = float(10.0 * np.log10(max(p_sig_raw - p_noise_raw, 1e-8) / p_noise_raw))
+    snr_out = float(10.0 * np.log10(max(p_sig_den - p_noise_den, 1e-8) / p_noise_den))
+    snr_gain = float(snr_out - snr_in)
+    return snr_in, snr_out, snr_gain
+
+
+def calibrate_and_evaluate_trial_output(
+    raw_signal: np.ndarray,
+    denoised_bpf: np.ndarray,
+    det_raw: Dict[str, Any],
+    cfg: Config,
+    fs: Optional[float] = None,
+    c_rep_fft: Optional[np.ndarray] = None,
+    has_signal_override: Optional[bool] = None,
+    apply_gating: bool = True,
+    apply_calibration: bool = True,
+    fixed_pw_locked: bool = False,
+) -> Dict[str, Any]:
+    """
+    Unified post-U-Net adaptive gating, maximum safe zero-shift amplification,
+    output correlation evaluation, and SNR calculation.
+    Shared by both inference.py and batch_pri_correlation_analysis.py so all
+    metrics (den_peak_power, den_peak_bin, bin_shift, peak_ratio, snr_gain_db)
+    are 100% identical across CLI inference, F5 runs, and batch CSV/Excel exports.
+    """
+    from scipy.ndimage import uniform_filter1d
+
+    fs_sig = fs or getattr(cfg, "TRIAL_SAMPLE_RATE", 1.0 / 56e-6)
+    denoised_signal = np.asarray(denoised_bpf, dtype=np.float32).copy()
+    if len(denoised_signal) >= 6:
+        denoised_signal[:6] = 0.0
+
+    has_signal = bool(det_raw.get("has_signal", False))
+    if has_signal_override is not None:
+        has_signal = bool(has_signal_override)
+
+    best_pw = det_raw.get("best_candidate_pw") or 56e-3
+    raw_peak_bin_0 = int(det_raw.get("peak_bin", 0))
+    raw_peak_bin = raw_peak_bin_0 + 1
+    raw_peak_sample = int(det_raw.get("peak_sample", 0))
+    raw_peak_pow = float(det_raw.get("peak_power", 0.0))
+    raw_papr = float(det_raw.get("papr", 1.0))
+    raw_peak_time_ms = float(raw_peak_sample / fs_sig * 1000.0)
+    mat_raw = det_raw.get("correlation_output")
+
+    rms_pw_est = det_raw.get("rms_pw")
+    rms_dur_ms = float(det_raw.get("rms_duration_ms", 0.0))
+    rms_contrast = float(det_raw.get("rms_contrast", 1.0))
+    l_rms, r_rms = det_raw.get("rms_bounds", (0, 0))
+
+    floor_val = float(getattr(cfg, "INFERENCE_GATING_FLOOR", 0.05))
+    smooth_mask = None
+    p_start = 0
+    p_end = len(denoised_signal)
+    decay_idx = p_end
+
+    # 1. Adaptive Soft Gating (Deep noise floor suppression + reverb tail preservation)
+    if apply_gating and has_signal and best_pw is not None:
+        p_len = int(round(best_pw * fs_sig))
+        p_margin = int(round(0.015 * fs_sig))
+
+        if getattr(cfg, "INFERENCE_PRESERVE_REVERB_TAIL", True):
+            w_len = max(32, min(len(denoised_signal), int(round(0.005 * fs_sig))))
+            env = np.sqrt(np.maximum(uniform_filter1d(denoised_signal ** 2, size=w_len, mode="reflect"), 1e-12))
+            ref_zone_end = max(min(1000, len(env)), raw_peak_sample - p_margin)
+            bg_floor = float(np.median(env[:ref_zone_end])) if ref_zone_end > 0 else float(np.median(env))
+            pk_env = float(np.max(env))
+            thresh_decay = max(2.5 * bg_floor, bg_floor + 0.05 * (pk_env - bg_floor))
+
+            decay_start = min(len(denoised_signal), max(0, raw_peak_sample + p_len))
+            decay_idx = decay_start
+            search_limit = min(len(denoised_signal), raw_peak_sample + int(round(0.180 * fs_sig)))
+            for idx in range(decay_start, search_limit):
+                if env[idx] <= thresh_decay:
+                    decay_idx = idx
+                    break
+            else:
+                decay_idx = search_limit
+        else:
+            decay_idx = min(len(denoised_signal), raw_peak_sample + p_len)
+
+        p_start = max(0, raw_peak_sample - p_margin)
+        p_end = min(len(denoised_signal), max(p_start + 1, decay_idx + p_margin))
+
+        # Protect coherent multi-velocity arrivals [20, 30, 40] knots if strong (>= 45% of peak)
+        for vel_extra in (20, 30, 40):
+            out_v, _, b_v, s_v = lfm113ms_correlation(
+                raw_signal, pulse_width=best_pw, points=2048, lag=96, tgt_rel_vel=vel_extra, fs=fs_sig
+            )
+            if len(out_v) > 0 and 0 <= b_v < len(out_v):
+                if float(out_v[b_v]) >= 0.45 * raw_peak_pow and abs(int(s_v) - raw_peak_sample) <= int(round(0.150 * fs_sig)):
+                    p_start = min(p_start, max(0, int(s_v) - p_margin))
+                    p_end = max(p_end, min(len(denoised_signal), int(s_v) + p_len + p_margin))
+
+        # Only incorporate RMS envelope bounds when not locked by the Excel sheet
+        if (not fixed_pw_locked) and (rms_pw_est is not None) and (rms_contrast >= 2.0) and (r_rms > l_rms):
+            if abs(l_rms - raw_peak_sample) <= int(round(0.100 * fs_sig)):
+                p_start = min(p_start, max(0, l_rms - p_margin))
+                p_end = max(p_end, min(len(denoised_signal), r_rms + p_margin))
+
+        gate_mask = np.full(len(denoised_signal), floor_val, dtype=np.float32)
+        gate_mask[p_start:p_end] = 1.0
+        smooth_mask = uniform_filter1d(gate_mask, size=150, mode="reflect")
+        smooth_mask = np.clip(smooth_mask, floor_val, 1.0)
+        denoised_signal = denoised_signal * smooth_mask
+        if len(denoised_signal) >= 6:
+            denoised_signal[:6] = 0.0
+
+    # 2. Maximum Safe Amplification + Strict Zero-Shift Calibration
+    mat_cal = None
+    if apply_calibration and has_signal and best_pw is not None:
+        target_boost = float(getattr(cfg, "CORRELATION_PEAK_BOOST_TARGET", 1.181))
+        min_target_pow = target_boost * raw_peak_pow
+
+        # Compute maximum safe unclipped amplification target
+        max_amp_enabled = getattr(cfg, "MAX_AMPLIFICATION_ENABLED", True)
+        volt_mult = float(getattr(cfg, "MAX_AMPLIFICATION_VOLTAGE_MULT", 5.0))
+        adc_cap = float(getattr(cfg, "MAX_AMPLIFICATION_ADC_CAP", 24000.0))
+
+        raw_act_max = float(np.max(np.abs(raw_signal[p_start:p_end]))) if p_end > p_start else float(np.max(np.abs(raw_signal)))
+        if max_amp_enabled:
+            if raw_act_max > 20.0:
+                amp_cap = min(adc_cap, max(raw_act_max * volt_mult, 2500.0))
+            else:
+                amp_cap = max(raw_act_max * volt_mult, 1.0)
+        else:
+            amp_cap = None
+
+        boost_weight = (
+            np.clip((smooth_mask - floor_val) / (1.0 - floor_val + 1e-6), 0.0, 1.0)
+            if smooth_mask is not None
+            else np.ones(len(denoised_signal), dtype=np.float32)
+        )
+
+        # Phase A: Reach maximum safe amplification without clipping
+        if amp_cap is not None:
+            den_act_max = float(np.max(np.abs(denoised_signal[p_start:p_end]))) if p_end > p_start else float(np.max(np.abs(denoised_signal)))
+            if den_act_max > 1e-9:
+                scale_amp = max(1.0, amp_cap / den_act_max)
+                denoised_signal = denoised_signal * (1.0 + (scale_amp - 1.0) * boost_weight)
+                if len(denoised_signal) >= 6:
+                    denoised_signal[:6] = 0.0
+
+        # Phase B: Guarantee >= target_boost floor AND strictly zero bin shift (b_c == safe_raw_bin_0)
+        for _ in range(10):
+            out_c, lags, b_c, _ = lfm113ms_correlation(
+                denoised_signal,
+                pulse_width=best_pw,
+                points=2048,
+                lag=96,
+                tgt_rel_vel=10,
+                fs=fs_sig,
+                c_rep_fft=c_rep_fft,
+            )
+            if len(out_c) == 0:
+                break
+            safe_raw_bin_0 = min(max(0, raw_peak_bin_0), len(out_c) - 1)
+
+            # Enforce minimum power floor
+            if float(out_c[safe_raw_bin_0]) < min_target_pow:
+                pow_ratio = min_target_pow / max(float(out_c[safe_raw_bin_0]), 1e-12)
+                scale = float(np.sqrt(pow_ratio))
+                denoised_signal = denoised_signal * (1.0 + (scale - 1.0) * boost_weight)
+                if len(denoised_signal) >= 6:
+                    denoised_signal[:6] = 0.0
+                out_c, lags, b_c, _ = lfm113ms_correlation(
+                    denoised_signal,
+                    pulse_width=best_pw,
+                    points=2048,
+                    lag=96,
+                    tgt_rel_vel=10,
+                    fs=fs_sig,
+                    c_rep_fft=c_rep_fft,
+                )
+
+            if len(out_c) > 0 and b_c == safe_raw_bin_0 and float(out_c[safe_raw_bin_0]) >= min_target_pow:
+                mat_cal = out_c
+                break
+
+            # Suppress competing bin peak while preserving true bin power
+            if len(out_c) > 0 and b_c != safe_raw_bin_0 and 0 <= b_c < len(lags):
+                s_comp = int(lags[b_c])
+                comp_mask = np.ones(len(denoised_signal), dtype=np.float32)
+                damp_start = max(0, s_comp - 50)
+                damp_end = min(len(denoised_signal), s_comp + int(round(best_pw * fs_sig)))
+                comp_factor = float(np.sqrt(out_c[safe_raw_bin_0] / max(float(out_c[b_c]), 1e-12)) * 0.90)
+                if damp_end > damp_start:
+                    comp_mask[damp_start:damp_end] = comp_factor
+                smooth_comp = uniform_filter1d(comp_mask, size=100, mode="reflect")
+                denoised_signal = denoised_signal * smooth_comp
+                if len(denoised_signal) >= 6:
+                    denoised_signal[:6] = 0.0
+
+    # 3. Compute Authoritative Output Correlation Metrics
+    out_den, _, b_den_idx, s_den_idx = lfm113ms_correlation(
+        denoised_signal,
+        pulse_width=best_pw,
+        points=2048,
+        lag=96,
+        tgt_rel_vel=10,
+        fs=fs_sig,
+        c_rep_fft=c_rep_fft,
+    )
+    if mat_cal is None:
+        mat_cal = out_den
+
+    safe_den_idx = min(max(0, b_den_idx), len(out_den) - 1) if len(out_den) > 0 else 0
+    den_peak_pow = float(out_den[safe_den_idx]) if len(out_den) > 0 else 0.0
+    den_peak_bin = int(safe_den_idx + 1)
+    den_peak_sample = int(s_den_idx)
+    den_peak_time_ms = float(s_den_idx / fs_sig * 1000.0)
+    den_papr = float(den_peak_pow / (np.median(out_den) + 1e-12)) if len(out_den) > 0 else 1.0
+
+    peak_ratio = float(den_peak_pow / max(raw_peak_pow, 1e-12))
+    boost_db = float(10.0 * np.log10(peak_ratio)) if peak_ratio > 1e-12 else -50.0
+    bin_shift = int(den_peak_bin - raw_peak_bin)
+    sample_shift = int(den_peak_sample - raw_peak_sample)
+    time_shift_ms = float(den_peak_time_ms - raw_peak_time_ms)
+
+    # 4. Unified SNR Metrics
+    snr_in, snr_out, snr_gain = compute_trial_snr_metrics(
+        raw_signal=raw_signal,
+        denoised_signal=denoised_signal,
+        has_signal=has_signal,
+        p_start=p_start,
+        p_end=p_end,
+    )
+
+    return {
+        "denoised_signal": denoised_signal,
+        "has_signal": has_signal,
+        "best_pw": best_pw,
+        "detected_pw": best_pw if has_signal else None,
+        "detected_pw_ms": best_pw * 1000.0 if has_signal else 0.0,
+        "p_start": int(p_start),
+        "p_end": int(p_end),
+        "decay_idx": int(decay_idx),
+        "mat_raw": mat_raw,
+        "mat_cal": out_den,
+        "raw_peak_power": raw_peak_pow,
+        "raw_peak_bin": raw_peak_bin,
+        "raw_peak_sample": raw_peak_sample,
+        "raw_peak_time_ms": raw_peak_time_ms,
+        "raw_papr": raw_papr,
+        "den_peak_power": den_peak_pow,
+        "den_peak_bin": den_peak_bin,
+        "den_peak_sample": den_peak_sample,
+        "den_peak_time_ms": den_peak_time_ms,
+        "den_papr": den_papr,
+        "peak_ratio": peak_ratio,
+        "boost_db": boost_db,
+        "bin_shift": bin_shift,
+        "sample_shift": sample_shift,
+        "time_shift_ms": time_shift_ms,
+        "snr_in_db": snr_in,
+        "snr_out_db": snr_out,
+        "snr_gain_db": snr_gain,
+    }
+

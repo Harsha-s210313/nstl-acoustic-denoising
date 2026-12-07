@@ -72,7 +72,10 @@ class Config:
     INFERENCE_GATING_ALPHA: float = 0.15
     INFERENCE_GATING_THRESHOLD_FACTOR: float = 2.0
     CORRELATION_PEAK_CALIBRATION: bool = True
-    CORRELATION_PEAK_BOOST_TARGET: float = 1.181
+    CORRELATION_PEAK_BOOST_TARGET: float = 1.181  # Minimum guaranteed peak boost floor
+    MAX_AMPLIFICATION_ENABLED: bool = True  # Amplify active pulse safely up to unclipped headroom with zero bin shift
+    MAX_AMPLIFICATION_VOLTAGE_MULT: float = 5.0  # Safe voltage gain multiplier (up to 25x correlation power boost)
+    MAX_AMPLIFICATION_ADC_CAP: float = 24000.0  # Safe 16-bit integer headroom (< 32,767 max ADC count)
     CORRELATION_PEAK_THRESHOLD: float = 1e13  # Minimum correlation peak power to consider signal present (>= 10^13)
     AUTO_DETECT_PULSE_WIDTH: bool = True  # Fallback auto-detection when no Excel sheet is provided
     CANDIDATE_PULSE_WIDTHS: List[float] = field(default_factory=lambda: [28e-3, 56e-3, 113e-3])
