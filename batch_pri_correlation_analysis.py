@@ -77,7 +77,6 @@ from utils import (
     denormalize_signal,
     to_tensor,
 )
-from detector import SignalDetectorCNN
 from unet import Configurable1DUNet
 
 
@@ -224,22 +223,15 @@ class BatchCorrelationAnalyzer:
         }
         self.c_rep_fft = self.c_rep_ffts[56e-3]  # legacy fallback
 
-        # Load Stage 1 SignalDetectorCNN (optional, graceful fallback if missing)
+        # Correlation-Spike Signal vs Noise Classifier is computed from the matched-filter correlation plot
         self.detector_model = None
         self.detector_loaded = False
-        det_ckpt_path = resolve_detector_checkpoint(self.config, detector_checkpoint)
-        if getattr(self.config, "DETECTOR_ENABLED", True) and det_ckpt_path:
-            try:
-                self.detector_model = SignalDetectorCNN(cfg=self.config).to(self.device)
-                det_ckpt = torch.load(det_ckpt_path, map_location=self.device)
-                self.detector_model.load_state_dict(det_ckpt["model_state_dict"])
-                self.detector_model.eval()
-                self.detector_loaded = True
-                logger.info("Loaded Stage 1 SignalDetectorCNN weights from: %s", det_ckpt_path)
-            except Exception as e:
-                logger.warning("Could not load Stage 1 Detector checkpoint (%s): %s", det_ckpt_path, e)
-                self.detector_model = None
-                self.detector_loaded = False
+        logger.info(
+            "Using Correlation-Spike Signal vs Noise Classifier (Min Dom: %.1fx, Min PAPR: %.1f, Peak Thr: %.1e).",
+            getattr(self.config, "SPIKE_CLASSIFIER_MIN_DOMINANCE", 4.5),
+            getattr(self.config, "SPIKE_CLASSIFIER_MIN_PAPR", 7.0),
+            self.threshold,
+        )
 
         # Load U-Net denoiser model once
         self.ckpt_path = resolve_model_checkpoint(self.config, checkpoint_path)
@@ -262,29 +254,16 @@ class BatchCorrelationAnalyzer:
         self.c_rep_ffts[pw] = c_fft
         return c_fft
 
-    def _classify_signal_noise(self, raw_signal: np.ndarray) -> Tuple[int, float, str]:
-        """Run Stage 1 CNN Signal vs Noise classifier safely."""
-        if not self.detector_loaded or self.detector_model is None or len(raw_signal) < 16:
-            return -1, 0.0, "N/A"
-        norm_d, _, _ = normalize_signal(raw_signal)
-        t_d = to_tensor(norm_d).to(self.device)
-        preds, probs = self.detector_model.predict(t_d)
-        pred_cls = int(preds[0].item())
-        conf = float(probs[0, 1].item())
-        label = "Signal" if pred_cls == 1 else "Noise"
-        return pred_cls, conf, f"{label} ({conf * 100.0:.1f}%)"
-
     def scan_channel_raw(
         self,
         file_path: str,
         fixed_pw: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
-        Lightweight Pass 1 scan on a channel: loads signal, runs Stage 1 Detector,
-        runs multi-pulse LFM correlation & safe RMS window estimation.
+        Lightweight Pass 1 scan on a channel: loads signal, runs multi-pulse LFM correlation
+        with correlation-spike Signal vs Noise classification & safe RMS window estimation.
         """
         raw_signal = load_dat_file(file_path)
-        det_pred, det_conf, det_verdict = self._classify_signal_noise(raw_signal)
         det_raw = detect_lfm_pulse_and_width(
             raw_signal,
             candidate_pws=self.candidate_pws,
@@ -295,7 +274,15 @@ class BatchCorrelationAnalyzer:
             fs=self.fs,
             precomputed_ffts=self.c_rep_ffts,
             fixed_pulse_width=fixed_pw,
+            min_dominance_ratio=getattr(self.config, "SPIKE_CLASSIFIER_MIN_DOMINANCE", 4.5),
+            min_papr=getattr(self.config, "SPIKE_CLASSIFIER_MIN_PAPR", 7.0),
+            high_band_ratio=getattr(self.config, "SPIKE_CLASSIFIER_HIGH_BAND_RATIO", 0.30),
+            max_high_band_fraction=getattr(self.config, "SPIKE_CLASSIFIER_MAX_HIGH_BAND_FRAC", 0.38),
         )
+        spike_cls = det_raw.get("spike_cls", {})
+        det_pred = int(spike_cls.get("pred", 1 if det_raw.get("has_signal", False) else 0))
+        det_conf = float(spike_cls.get("confidence", 0.0))
+        det_verdict = str(spike_cls.get("verdict", "Signal Present" if det_pred == 1 else "Noise Only"))
         return {
             "raw_signal": raw_signal,
             "det_raw": det_raw,
@@ -343,30 +330,25 @@ class BatchCorrelationAnalyzer:
                 "status": "EMPTY_FILE",
             }
 
-        # Stage 1 CNN Signal vs Noise Detection
-        if cached_scan is not None and "det_pred" in cached_scan:
-            det_pred = cached_scan["det_pred"]
-            det_conf = cached_scan["det_conf"]
-            det_verdict = cached_scan["det_verdict"]
-        else:
-            det_pred, det_conf, det_verdict = self._classify_signal_noise(raw_signal)
-
-        # 1. Multi-Pulse Width Detection & Signal Verification (>= 10^13)
+        # 1. Multi-Pulse Width Detection & Correlation-Spike Classification (>= 10^13)
         det_raw = None
         if cached_scan is not None and "det_raw" in cached_scan:
             cand_det = cached_scan["det_raw"]
             if fixed_pw is None or (fixed_pw in cand_det.get("pw_results", {})):
                 det_raw = cand_det
-                if fixed_pw is not None and det_raw.get("has_signal", False):
+                if fixed_pw is not None:
                     # Re-bind selected pulse width cleanly from cached pw_results
                     chosen = det_raw["pw_results"][fixed_pw]
+                    chosen_cls = chosen.get("spike_cls", det_raw.get("spike_cls", {}))
+                    chosen_has_sig = bool(chosen_cls.get("has_signal", det_raw.get("has_signal", False)))
                     rms_pw_est, rms_dur_ms, rms_contrast, l_rms, r_rms = estimate_pulse_width_rms(
-                        raw_signal, fs=self.fs, center_sample=int(chosen["peak_sample"])
+                        raw_signal, fs=self.fs, center_sample=int(chosen["peak_sample"]) if chosen_has_sig else None
                     )
                     det_raw = {
                         **det_raw,
-                        "pulse_width": fixed_pw,
-                        "pulse_width_ms": fixed_pw * 1000.0,
+                        "has_signal": chosen_has_sig,
+                        "pulse_width": fixed_pw if chosen_has_sig else None,
+                        "pulse_width_ms": fixed_pw * 1000.0 if chosen_has_sig else 0.0,
                         "best_candidate_pw": fixed_pw,
                         "peak_power": chosen["peak_power"],
                         "peak_bin": chosen["peak_bin"],
@@ -378,6 +360,7 @@ class BatchCorrelationAnalyzer:
                         "rms_duration_ms": rms_dur_ms,
                         "rms_contrast": rms_contrast,
                         "rms_bounds": (l_rms, r_rms),
+                        "spike_cls": chosen_cls,
                     }
 
         if det_raw is None:
@@ -391,7 +374,16 @@ class BatchCorrelationAnalyzer:
                 fs=self.fs,
                 precomputed_ffts=self.c_rep_ffts,
                 fixed_pulse_width=fixed_pw,
+                min_dominance_ratio=getattr(self.config, "SPIKE_CLASSIFIER_MIN_DOMINANCE", 4.5),
+                min_papr=getattr(self.config, "SPIKE_CLASSIFIER_MIN_PAPR", 7.0),
+                high_band_ratio=getattr(self.config, "SPIKE_CLASSIFIER_HIGH_BAND_RATIO", 0.30),
+                max_high_band_fraction=getattr(self.config, "SPIKE_CLASSIFIER_MAX_HIGH_BAND_FRAC", 0.38),
             )
+
+        spike_cls = det_raw.get("spike_cls", {})
+        det_pred = int(spike_cls.get("pred", 1 if det_raw.get("has_signal", False) else 0))
+        det_conf = float(spike_cls.get("confidence", 0.0))
+        det_verdict = str(spike_cls.get("verdict", "Signal Present" if det_pred == 1 else "Noise Only"))
 
         has_signal = bool(det_raw["has_signal"])
         best_pw = det_raw["best_candidate_pw"] or fixed_pw or 56e-3
@@ -408,10 +400,6 @@ class BatchCorrelationAnalyzer:
         rms_dur_ms = float(det_raw.get("rms_duration_ms", 0.0))
         rms_contrast = float(det_raw.get("rms_contrast", 1.0))
         l_rms, r_rms = det_raw.get("rms_bounds", (0, 0))
-
-        # Hybrid Stage 1 Detector + Coherent Physics Fusion
-        if has_signal and self.detector_loaded and det_pred == 0 and det_conf < 0.25 and raw_papr < 8.0:
-            has_signal = False
 
         detected_pw_str = f"{best_pw * 1000:.0f}ms" if has_signal else "None (Noise)"
 
@@ -668,7 +656,7 @@ def save_reports_to_excel(
             "PRI Folder",
             "Channel File",
             "Length (Samples)",
-            "Stage 1 Detector",
+            "Correlation Spike Classifier",
             "Has Signal (Peak > 10^13)",
             "Detected Pulse Width",
             "PW Source",
@@ -877,7 +865,7 @@ def save_reports_to_docx(
 
         p_exec = doc.add_paragraph()
         p_exec.add_run(
-            f"This report presents the Stage 1 Signal Detection and matched-filter cross-correlation analysis of {total_ch} hydrophone channels "
+            f"This report presents the Correlation-Spike Signal Detection and matched-filter cross-correlation analysis of {total_ch} hydrophone channels "
             f"across {len(pri_summaries)} PRI folders processed by the fine-tuned U-Net acoustic denoiser. "
             f"Each channel was evaluated against the official NSTL Doppler replica algorithm (Lfm113ms.m, multi-pulse 28ms/56ms/113ms & NVRAM/PRI consensus, fs=17857.14 Hz) "
             f"to verify that zero temporal lag/range-bin shift occurs and that correlation peak power is preserved and boosted.\n\n"

@@ -77,12 +77,17 @@ class Config:
     MAX_AMPLIFICATION_VOLTAGE_MULT: float = 5.0  # Safe voltage gain multiplier (up to 25x correlation power boost)
     MAX_AMPLIFICATION_ADC_CAP: float = 24000.0  # Safe 16-bit integer headroom (< 32,767 max ADC count)
     CORRELATION_PEAK_THRESHOLD: float = 1e13  # Minimum correlation peak power to consider signal present (>= 10^13)
+    SPIKE_CLASSIFIER_MIN_DOMINANCE: float = 4.5  # Min Peak / Median(local spikes) ratio for signal vs noise
+    SPIKE_CLASSIFIER_MIN_PAPR: float = 7.0  # Min Peak / Median(correlation floor)
+    SPIKE_CLASSIFIER_HIGH_BAND_RATIO: float = 0.30  # Amplitude band >= 30% of peak used to measure noise-spike crowding
+    SPIKE_CLASSIFIER_MAX_HIGH_BAND_FRAC: float = 0.38  # Max fraction of spikes allowed in upper amplitude band
+    COHERENT_ARRIVAL_MIN_FRAC: float = 0.25  # Preserve earlier/secondary coherent arrivals >= 25% of global peak & >= threshold
     AUTO_DETECT_PULSE_WIDTH: bool = True  # Fallback auto-detection when no Excel sheet is provided
     CANDIDATE_PULSE_WIDTHS: List[float] = field(default_factory=lambda: [28e-3, 56e-3, 113e-3])
     PULSE_WIDTH_EXCEL_PATH: Optional[str] = None  # Two-column Excel/CSV sheet (PRI Name, Pulse Width) with header row
     NVRAM_FILE: Optional[str] = None  # Alias for PULSE_WIDTH_EXCEL_PATH
     FIXED_PULSE_WIDTH_MS: Optional[float] = None  # Optional explicit override (28.0, 56.0, or 113.0)
-    DETECTOR_ENABLED: bool = True  # Stage 1 CNN signal vs noise classifier
+    DETECTOR_ENABLED: bool = False  # Legacy 1D CNN disabled; correlation-spike classifier is used instead
 
     # --------------------------------------------------------------------------
     # Stage 1: Detector Hyperparameters

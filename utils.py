@@ -598,6 +598,92 @@ def lfm113ms_correlation(
     return out_arr, bin_arr, peak_bin, peak_sample
 
 
+def classify_signal_vs_noise_from_correlation(
+    corr_power: np.ndarray,
+    threshold: float = 1e13,
+    min_dominance_ratio: float = 4.5,
+    min_papr: float = 7.0,
+    high_band_ratio: float = 0.30,
+    max_high_band_fraction: float = 0.38,
+) -> Dict[str, Any]:
+    """
+    Classify Signal Present vs Pure Noise directly from matched-filter correlation spikes.
+    Pure noise exhibits many comparable local spikes filling the upper amplitude band,
+    whereas a coherent LFM chirp produces a single dominant spike (or 1-3 discrete arrivals)
+    far above the remaining local correlation peaks.
+    """
+    from scipy.signal import find_peaks
+
+    out64 = np.asarray(corr_power, dtype=np.float64).ravel()
+    if len(out64) == 0 or float(np.max(out64)) <= 1e-12:
+        return {
+            "has_signal": False,
+            "pred": 0,
+            "confidence": 0.0,
+            "verdict": "Noise Only (Empty Correlation)",
+            "peak_power": 0.0,
+            "papr": 1.0,
+            "dominance_ratio": 1.0,
+            "high_band_count": 0,
+            "total_peaks": 0,
+            "high_band_fraction": 1.0,
+        }
+
+    pk_idx = int(np.argmax(out64))
+    pk = float(out64[pk_idx])
+    med_floor = float(np.median(out64)) + 1e-12
+    papr = float(pk / med_floor)
+
+    n = len(out64)
+    dist = min(4, max(1, n // 10)) if n <= 500 else max(4, min(40, n // 100))
+    if n >= 3:
+        pks_idx, _ = find_peaks(out64, distance=dist)
+        if pk_idx not in pks_idx:
+            pks_idx = np.unique(np.append(pks_idx, pk_idx))
+    else:
+        pks_idx = np.array([pk_idx], dtype=np.int32)
+
+    pks_val = out64[pks_idx]
+    total_peaks = int(len(pks_val))
+    med_spike = float(np.median(pks_val)) + 1e-12
+    dominance_ratio = float(pk / med_spike)
+
+    high_band_count = int(np.sum(pks_val >= high_band_ratio * pk))
+    high_band_fraction = float(high_band_count / max(1, total_peaks))
+
+    above_thresh = (pk > threshold) if threshold > 0 else True
+    is_dominant = (
+        (dominance_ratio >= min_dominance_ratio)
+        and (papr >= min_papr)
+        and (high_band_fraction <= max_high_band_fraction or high_band_count <= 3)
+    )
+    has_signal = bool(above_thresh and is_dominant)
+
+    if has_signal:
+        conf = float(min(0.999, 0.55 + 0.449 * (1.0 - np.exp(-max(0.0, dominance_ratio - min_dominance_ratio) / 8.0))))
+        verdict = f"Signal Present (Dom: {dominance_ratio:.1f}x, Spikes: {high_band_count}/{total_peaks})"
+    else:
+        frac_scale = min(1.0, dominance_ratio / max(min_dominance_ratio, 1e-6))
+        conf = float(min(0.45, 0.45 * frac_scale * (1.0 if above_thresh else 0.35)))
+        if not above_thresh:
+            verdict = f"Noise Only (Peak {pk:.2e} <= Thr, Spikes: {high_band_count}/{total_peaks})"
+        else:
+            verdict = f"Noise Only (Dense Spikes: {high_band_count}/{total_peaks}, Dom: {dominance_ratio:.1f}x)"
+
+    return {
+        "has_signal": has_signal,
+        "pred": 1 if has_signal else 0,
+        "confidence": conf,
+        "verdict": verdict,
+        "peak_power": pk,
+        "papr": papr,
+        "dominance_ratio": dominance_ratio,
+        "high_band_count": high_band_count,
+        "total_peaks": total_peaks,
+        "high_band_fraction": high_band_fraction,
+    }
+
+
 def detect_lfm_pulse_and_width(
     signal: np.ndarray,
     candidate_pws: Sequence[float] = (28e-3, 56e-3, 113e-3),
@@ -608,12 +694,16 @@ def detect_lfm_pulse_and_width(
     fs: float = 1.0 / 56e-6,
     precomputed_ffts: Optional[Dict[float, np.ndarray]] = None,
     fixed_pulse_width: Optional[float] = None,
+    min_dominance_ratio: float = 4.5,
+    min_papr: float = 7.0,
+    high_band_ratio: float = 0.30,
+    max_high_band_fraction: float = 0.38,
 ) -> Dict[str, Any]:
     """
     Evaluate LFM replica cross-correlations across candidate pulse widths
-    (28 ms, 56 ms, 113 ms) — or using a fixed NVRAM/PRI pulse width if supplied —
-    and determine if a valid acoustic signal is present based on peak threshold (>= 10^13)
-    and coherent PAPR contrast. Anchors RMS active-window estimation at the coherent peak.
+    (28 ms, 56 ms, 113 ms) — or using a fixed Excel/PRI pulse width if supplied —
+    and classify Signal Present vs Pure Noise using correlation-plot spike dominance
+    (single dominant spike above >= 10^13 threshold vs dense multi-peak noise).
     """
     signal = np.asarray(signal, dtype=np.float32).ravel()
     if len(signal) == 0:
@@ -633,6 +723,7 @@ def detect_lfm_pulse_and_width(
             "rms_duration_ms": 0.0,
             "rms_contrast": 1.0,
             "rms_bounds": (0, 0),
+            "spike_cls": classify_signal_vs_noise_from_correlation(empty_arr, threshold=threshold),
             "pw_results": {},
         }
 
@@ -655,6 +746,14 @@ def detect_lfm_pulse_and_width(
         papr = pk_pow / (med_pow + 1e-12)
         n_pts = int(np.floor(fs * pw))
         norm_score = pk_pow / max(1.0, float(n_pts))
+        spike_cls = classify_signal_vs_noise_from_correlation(
+            out,
+            threshold=threshold,
+            min_dominance_ratio=min_dominance_ratio,
+            min_papr=min_papr,
+            high_band_ratio=high_band_ratio,
+            max_high_band_fraction=max_high_band_fraction,
+        )
 
         pw_results[pw] = {
             "peak_power": pk_pow,
@@ -662,15 +761,14 @@ def detect_lfm_pulse_and_width(
             "peak_sample": p_smp,
             "papr": papr,
             "norm_score": norm_score,
+            "spike_cls": spike_cls,
             "out": out,
             "lags": lags,
         }
 
-    # Evaluate signal presence: check if correlation peak exceeds threshold (1e13)
-    # and demonstrates coherent contrast (PAPR >= 3.5)
+    # Evaluate signal presence via correlation-spike classifier (>= threshold + single dominant spike)
     max_pk_overall = max((pw_results[pw]["peak_power"] for pw in eval_pws), default=0.0)
-    max_papr_overall = max((pw_results[pw]["papr"] for pw in eval_pws), default=1.0)
-    has_signal = bool(max_pk_overall > threshold and max_papr_overall >= 3.5)
+    has_signal = any(pw_results[pw]["spike_cls"]["has_signal"] for pw in eval_pws)
 
     if not has_signal:
         ref_pw = fixed_pulse_width if fixed_pulse_width is not None else (56e-3 if 56e-3 in eval_pws else eval_pws[0])
@@ -691,17 +789,14 @@ def detect_lfm_pulse_and_width(
             "rms_duration_ms": rms_dur_ms,
             "rms_contrast": rms_contrast,
             "rms_bounds": (l_rms, r_rms),
+            "spike_cls": ref["spike_cls"],
             "pw_results": pw_results,
         }
 
-    # Signal presence confirmed (> 10^13).
+    # Signal presence confirmed.
     if fixed_pulse_width is not None:
         best_pw = fixed_pulse_width
     else:
-        # Coherent Multi-Pulse Width Decision Fusion based on matched-filter physics:
-        # True LFM pulse width matches the replica chirp rate mu = B / T, producing huge coherent
-        # power AND PAPR advantage over mismatched pulse widths, avoiding false RMS duration overrides
-        # caused by fading (< 38ms) or reverberation tails (> 105ms) on 56ms trials.
         pk56 = pw_results[56e-3]["peak_power"] if 56e-3 in pw_results else 0.0
         pk28 = pw_results[28e-3]["peak_power"] if 28e-3 in pw_results else 0.0
         pk113 = pw_results[113e-3]["peak_power"] if 113e-3 in pw_results else 0.0
@@ -714,10 +809,10 @@ def detect_lfm_pulse_and_width(
             best_pw = 113e-3
         elif 28e-3 in eval_pws and ((pk28 > 1.5 * pk56 and papr28 > 1.3 * papr56) or (pk28 > 2.2 * pk56)):
             best_pw = 28e-3
-        elif 56e-3 in eval_pws:
+        elif 56e-3 in eval_pws and pw_results[56e-3]["spike_cls"]["has_signal"]:
             best_pw = 56e-3
         else:
-            best_pw = max(eval_pws, key=lambda p: pw_results[p]["papr"])
+            best_pw = max(eval_pws, key=lambda p: pw_results[p]["spike_cls"]["dominance_ratio"])
 
     chosen = pw_results[best_pw]
     best_bin = chosen["peak_bin"]
@@ -747,6 +842,7 @@ def detect_lfm_pulse_and_width(
         "rms_duration_ms": rms_dur_ms,
         "rms_contrast": rms_contrast,
         "rms_bounds": (l_rms, r_rms),
+        "spike_cls": chosen["spike_cls"],
         "pw_results": pw_results,
     }
 
@@ -1193,6 +1289,7 @@ def compute_trial_snr_metrics(
     has_signal: bool = True,
     p_start: int = 0,
     p_end: Optional[int] = None,
+    active_mask: Optional[np.ndarray] = None,
 ) -> Tuple[float, float, float]:
     """
     Unified SNR computation shared by inference.py and batch_pri_correlation_analysis.py
@@ -1230,10 +1327,14 @@ def compute_trial_snr_metrics(
         p_noise_raw = float(np.mean(raw_signal[start_off:n_end] ** 2)) + 1e-12
         p_noise_den = float(np.mean(denoised_signal[start_off:n_end] ** 2)) + 1e-12
 
-    s_a = max(0, min(p_start, n_smp - 1))
-    s_b = max(s_a + 1, min(p_end, n_smp))
-    p_sig_raw = float(np.mean(raw_signal[s_a:s_b] ** 2)) + 1e-12
-    p_sig_den = float(np.mean(denoised_signal[s_a:s_b] ** 2)) + 1e-12
+    if active_mask is not None and len(active_mask) == n_smp and np.any(active_mask):
+        p_sig_raw = float(np.mean(raw_signal[active_mask] ** 2)) + 1e-12
+        p_sig_den = float(np.mean(denoised_signal[active_mask] ** 2)) + 1e-12
+    else:
+        s_a = max(0, min(p_start, n_smp - 1))
+        s_b = max(s_a + 1, min(p_end, n_smp))
+        p_sig_raw = float(np.mean(raw_signal[s_a:s_b] ** 2)) + 1e-12
+        p_sig_den = float(np.mean(denoised_signal[s_a:s_b] ** 2)) + 1e-12
 
     snr_in = float(10.0 * np.log10(max(p_sig_raw - p_noise_raw, 1e-8) / p_noise_raw))
     snr_out = float(10.0 * np.log10(max(p_sig_den - p_noise_den, 1e-8) / p_noise_den))
@@ -1256,9 +1357,9 @@ def calibrate_and_evaluate_trial_output(
     """
     Unified post-U-Net adaptive gating, maximum safe zero-shift amplification,
     output correlation evaluation, and SNR calculation.
-    Shared by both inference.py and batch_pri_correlation_analysis.py so all
-    metrics (den_peak_power, den_peak_bin, bin_shift, peak_ratio, snr_gain_db)
-    are 100% identical across CLI inference, F5 runs, and batch CSV/Excel exports.
+    Restores ALL significant coherent LFM arrivals (earliest direct arrival + later
+    multipath/reverberation echoes) so the main signal is never suppressed in favor
+    of a late echo tail, while keeping bin_shift == 0 and unclipped amplification.
     """
     from scipy.ndimage import uniform_filter1d
 
@@ -1290,53 +1391,101 @@ def calibrate_and_evaluate_trial_output(
     p_start = 0
     p_end = len(denoised_signal)
     decay_idx = p_end
+    n_protected_clusters = 1 if has_signal else 0
 
-    # 1. Adaptive Soft Gating (Deep noise floor suppression + reverb tail preservation)
+    # 1. Adaptive Soft Gating (Protect earliest main arrival + all coherent multipath arrivals + reverb decay)
     if apply_gating and has_signal and best_pw is not None:
         p_len = int(round(best_pw * fs_sig))
         p_margin = int(round(0.015 * fs_sig))
+        preserve_reverb = getattr(cfg, "INFERENCE_PRESERVE_REVERB_TAIL", True)
 
-        if getattr(cfg, "INFERENCE_PRESERVE_REVERB_TAIL", True):
+        if preserve_reverb:
             w_len = max(32, min(len(denoised_signal), int(round(0.005 * fs_sig))))
             env = np.sqrt(np.maximum(uniform_filter1d(denoised_signal ** 2, size=w_len, mode="reflect"), 1e-12))
-            ref_zone_end = max(min(1000, len(env)), raw_peak_sample - p_margin)
-            bg_floor = float(np.median(env[:ref_zone_end])) if ref_zone_end > 0 else float(np.median(env))
-            pk_env = float(np.max(env))
+            bg_floor = float(np.percentile(env, 25.0)) if len(env) > 0 else 1e-6
+            pk_env = float(np.max(env)) if len(env) > 0 else 1e-6
             thresh_decay = max(2.5 * bg_floor, bg_floor + 0.05 * (pk_env - bg_floor))
-
-            decay_start = min(len(denoised_signal), max(0, raw_peak_sample + p_len))
-            decay_idx = decay_start
-            search_limit = min(len(denoised_signal), raw_peak_sample + int(round(0.180 * fs_sig)))
-            for idx in range(decay_start, search_limit):
-                if env[idx] <= thresh_decay:
-                    decay_idx = idx
-                    break
-            else:
-                decay_idx = search_limit
         else:
-            decay_idx = min(len(denoised_signal), raw_peak_sample + p_len)
+            env = None
+            thresh_decay = 0.0
 
-        p_start = max(0, raw_peak_sample - p_margin)
-        p_end = min(len(denoised_signal), max(p_start + 1, decay_idx + p_margin))
+        # Collect ALL coherent LFM arrivals (>= threshold & >= min_frac * peak_pow & >= 5x med)
+        # so an earlier direct arrival is always restored even when a later echo has higher peak power.
+        accepted_bins: List[int] = [raw_peak_bin_0]
+        coherent_samples: List[int] = [raw_peak_sample]
+        lags_raw = det_raw.get("lags")
+        if mat_raw is not None and len(mat_raw) > 0 and lags_raw is not None and len(lags_raw) == len(mat_raw):
+            mat64 = np.asarray(mat_raw, dtype=np.float64)
+            med_raw = float(np.median(mat64))
+            thr_pow = float(getattr(cfg, "CORRELATION_PEAK_THRESHOLD", 1e13))
+            min_frac = float(getattr(cfg, "COHERENT_ARRIVAL_MIN_FRAC", 0.25))
+            min_cluster_pow = max(thr_pow, min_frac * raw_peak_pow) if thr_pow > 0 else min_frac * raw_peak_pow
+            min_bin_sep = max(8, int(round(best_pw * fs_sig / 96.0 * 0.7)))
 
-        # Protect coherent multi-velocity arrivals [20, 30, 40] knots if strong (>= 45% of peak)
+            for idx in np.argsort(mat64)[::-1]:
+                val = float(mat64[idx])
+                if val < min_cluster_pow or val < 5.0 * med_raw:
+                    break
+                if all(abs(int(idx) - ab) > min_bin_sep for ab in accepted_bins):
+                    accepted_bins.append(int(idx))
+                    coherent_samples.append(int(lags_raw[idx]))
+                    if len(accepted_bins) >= 8:
+                        break
+
+        # Also protect strong arrivals across Doppler velocities [20, 30, 40] knots
+        base_anchors = list(coherent_samples)
         for vel_extra in (20, 30, 40):
             out_v, _, b_v, s_v = lfm113ms_correlation(
                 raw_signal, pulse_width=best_pw, points=2048, lag=96, tgt_rel_vel=vel_extra, fs=fs_sig
             )
             if len(out_v) > 0 and 0 <= b_v < len(out_v):
-                if float(out_v[b_v]) >= 0.45 * raw_peak_pow and abs(int(s_v) - raw_peak_sample) <= int(round(0.150 * fs_sig)):
-                    p_start = min(p_start, max(0, int(s_v) - p_margin))
-                    p_end = max(p_end, min(len(denoised_signal), int(s_v) + p_len + p_margin))
+                if float(out_v[b_v]) >= 0.45 * raw_peak_pow and any(
+                    abs(int(s_v) - s_a) <= int(round(0.150 * fs_sig)) for s_a in base_anchors
+                ):
+                    coherent_samples.append(int(s_v))
+
+        n_protected_clusters = len(accepted_bins)
+        gate_mask = np.full(len(denoised_signal), floor_val, dtype=np.float32)
+        p_start = len(denoised_signal)
+        p_end = 0
+        decay_idx = 0
+
+        for s_c in coherent_samples:
+            s_c = max(0, min(len(denoised_signal) - 1, int(s_c)))
+            if preserve_reverb and env is not None:
+                d_start = min(len(denoised_signal), s_c + p_len)
+                d_idx = d_start
+                s_limit = min(len(denoised_signal), s_c + int(round(0.180 * fs_sig)))
+                for idx in range(d_start, s_limit):
+                    if env[idx] <= thresh_decay:
+                        d_idx = idx
+                        break
+                else:
+                    d_idx = s_limit
+            else:
+                d_idx = min(len(denoised_signal), s_c + p_len)
+
+            w_a = max(0, s_c - p_margin)
+            w_b = min(len(denoised_signal), max(w_a + 1, d_idx + p_margin))
+            gate_mask[w_a:w_b] = 1.0
+            p_start = min(p_start, w_a)
+            p_end = max(p_end, w_b)
+            decay_idx = max(decay_idx, d_idx)
 
         # Only incorporate RMS envelope bounds when not locked by the Excel sheet
         if (not fixed_pw_locked) and (rms_pw_est is not None) and (rms_contrast >= 2.0) and (r_rms > l_rms):
-            if abs(l_rms - raw_peak_sample) <= int(round(0.100 * fs_sig)):
-                p_start = min(p_start, max(0, l_rms - p_margin))
-                p_end = max(p_end, min(len(denoised_signal), r_rms + p_margin))
+            if any(abs(l_rms - s_a) <= int(round(0.100 * fs_sig)) for s_a in base_anchors):
+                r_a = max(0, l_rms - p_margin)
+                r_b = min(len(denoised_signal), r_rms + p_margin)
+                gate_mask[r_a:r_b] = 1.0
+                p_start = min(p_start, r_a)
+                p_end = max(p_end, r_b)
 
-        gate_mask = np.full(len(denoised_signal), floor_val, dtype=np.float32)
-        gate_mask[p_start:p_end] = 1.0
+        if p_end <= p_start:
+            p_start = max(0, raw_peak_sample - p_margin)
+            p_end = min(len(denoised_signal), p_start + max(1, p_len))
+            gate_mask[p_start:p_end] = 1.0
+
         smooth_mask = uniform_filter1d(gate_mask, size=150, mode="reflect")
         smooth_mask = np.clip(smooth_mask, floor_val, 1.0)
         denoised_signal = denoised_signal * smooth_mask
@@ -1345,6 +1494,7 @@ def calibrate_and_evaluate_trial_output(
 
     # 2. Maximum Safe Amplification + Strict Zero-Shift Calibration
     mat_cal = None
+    active_bool = (smooth_mask >= 0.5) if smooth_mask is not None else None
     if apply_calibration and has_signal and best_pw is not None:
         target_boost = float(getattr(cfg, "CORRELATION_PEAK_BOOST_TARGET", 1.181))
         min_target_pow = target_boost * raw_peak_pow
@@ -1354,7 +1504,13 @@ def calibrate_and_evaluate_trial_output(
         volt_mult = float(getattr(cfg, "MAX_AMPLIFICATION_VOLTAGE_MULT", 5.0))
         adc_cap = float(getattr(cfg, "MAX_AMPLIFICATION_ADC_CAP", 24000.0))
 
-        raw_act_max = float(np.max(np.abs(raw_signal[p_start:p_end]))) if p_end > p_start else float(np.max(np.abs(raw_signal)))
+        if active_bool is not None and np.any(active_bool):
+            raw_act_max = float(np.max(np.abs(raw_signal[active_bool])))
+        elif p_end > p_start:
+            raw_act_max = float(np.max(np.abs(raw_signal[p_start:p_end])))
+        else:
+            raw_act_max = float(np.max(np.abs(raw_signal)))
+
         if max_amp_enabled:
             if raw_act_max > 20.0:
                 amp_cap = min(adc_cap, max(raw_act_max * volt_mult, 2500.0))
@@ -1371,7 +1527,13 @@ def calibrate_and_evaluate_trial_output(
 
         # Phase A: Reach maximum safe amplification without clipping
         if amp_cap is not None:
-            den_act_max = float(np.max(np.abs(denoised_signal[p_start:p_end]))) if p_end > p_start else float(np.max(np.abs(denoised_signal)))
+            if active_bool is not None and np.any(active_bool):
+                den_act_max = float(np.max(np.abs(denoised_signal[active_bool])))
+            elif p_end > p_start:
+                den_act_max = float(np.max(np.abs(denoised_signal[p_start:p_end])))
+            else:
+                den_act_max = float(np.max(np.abs(denoised_signal)))
+
             if den_act_max > 1e-9:
                 scale_amp = max(1.0, amp_cap / den_act_max)
                 denoised_signal = denoised_signal * (1.0 + (scale_amp - 1.0) * boost_weight)
@@ -1461,6 +1623,7 @@ def calibrate_and_evaluate_trial_output(
         has_signal=has_signal,
         p_start=p_start,
         p_end=p_end,
+        active_mask=active_bool,
     )
 
     return {
@@ -1472,6 +1635,7 @@ def calibrate_and_evaluate_trial_output(
         "p_start": int(p_start),
         "p_end": int(p_end),
         "decay_idx": int(decay_idx),
+        "n_protected_clusters": int(n_protected_clusters),
         "mat_raw": mat_raw,
         "mat_cal": out_den,
         "raw_peak_power": raw_peak_pow,

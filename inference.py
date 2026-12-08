@@ -29,6 +29,7 @@ try:
         lfm113ms_correlation,
         detect_pulse_via_lfm_correlation,
         detect_lfm_pulse_and_width,
+        classify_signal_vs_noise_from_correlation,
         calibrate_and_evaluate_trial_output,
         estimate_pulse_width_rms,
         parse_pulse_width_value,
@@ -39,7 +40,6 @@ try:
         ensure_dir,
         to_tensor,
     )
-    from .detector import SignalDetectorCNN
     from .unet import Configurable1DUNet
 except (ImportError, ValueError):
     from config import Config, default_config
@@ -56,6 +56,7 @@ except (ImportError, ValueError):
         lfm113ms_correlation,
         detect_pulse_via_lfm_correlation,
         detect_lfm_pulse_and_width,
+        classify_signal_vs_noise_from_correlation,
         calibrate_and_evaluate_trial_output,
         estimate_pulse_width_rms,
         parse_pulse_width_value,
@@ -66,7 +67,6 @@ except (ImportError, ValueError):
         ensure_dir,
         to_tensor,
     )
-    from detector import SignalDetectorCNN
     from unet import Configurable1DUNet
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -224,43 +224,10 @@ def run_pipeline(
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
 
-    # 3A. Stage 1: Signal vs Noise CNN Detector Evaluation
-    det_ckpt_path = detector_checkpoint or getattr(config, "DETECTOR_CHECKPOINT", "models/detector_best.pth")
-    if det_ckpt_path and not os.path.isfile(det_ckpt_path):
-        for cand in [
-            os.path.join(script_dir, det_ckpt_path),
-            os.path.join(script_dir, "models", os.path.basename(det_ckpt_path)),
-            os.path.join(script_dir, os.path.basename(det_ckpt_path)),
-        ]:
-            if os.path.isfile(cand):
-                det_ckpt_path = cand
-                break
-
-    detector_verdict = "Detector not loaded"
+    # 3A. Correlation-Spike Signal vs Noise Classifier (replaces legacy 1D CNN detector)
+    detector_verdict = "Correlation Spike Classifier Pending"
     detector_confidence = 0.0
-    detector_pred = -1
-    detector_loaded = False
-
-    if getattr(config, "DETECTOR_ENABLED", True) and det_ckpt_path and os.path.isfile(det_ckpt_path):
-        try:
-            det_model = SignalDetectorCNN(cfg=config).to(dev)
-            det_ckpt = torch.load(det_ckpt_path, map_location=dev)
-            det_model.load_state_dict(det_ckpt["model_state_dict"])
-            det_model.eval()
-
-            det_norm, _, _ = normalize_signal(eval_signal)
-            det_tensor = to_tensor(det_norm).to(dev)
-            preds, probs = det_model.predict(det_tensor)
-            detector_pred = int(preds[0].item())
-            detector_confidence = float(probs[0, 1].item())
-            verdict_text = "Signal Present" if detector_pred == 1 else "Noise Only"
-            detector_verdict = f"{verdict_text} (Conf: {detector_confidence * 100.0:.1f}%)"
-            detector_loaded = True
-            logger.info("Stage 1 Detector: %s", detector_verdict)
-        except Exception as e:
-            logger.warning("Failed evaluating Stage 1 Detector: %s", e)
-    else:
-        logger.debug("Detector checkpoint not found at %s. Using correlation/RMS verification.", det_ckpt_path)
+    detector_pred = 0
 
     # 3B. Stage 2: U-Net Denoiser Evaluation
 
@@ -385,7 +352,7 @@ def run_pipeline(
                         pri_hint, pw_sheet
                     )
 
-        # Multi-pulse width detection (28 ms, 56 ms, 113 ms) & Signal Presence Verification (Threshold: 1e13)
+        # Multi-pulse width detection (28 ms, 56 ms, 113 ms) & Correlation-Spike Classification (>= 10^13)
         candidate_pws = getattr(config, "CANDIDATE_PULSE_WIDTHS", [28e-3, 56e-3, 113e-3])
         threshold = getattr(config, "CORRELATION_PEAK_THRESHOLD", 1e13)
 
@@ -398,18 +365,19 @@ def run_pipeline(
             tgt_rel_vel=10,
             fs=fs_sig,
             fixed_pulse_width=fixed_pw,
+            min_dominance_ratio=getattr(config, "SPIKE_CLASSIFIER_MIN_DOMINANCE", 4.5),
+            min_papr=getattr(config, "SPIKE_CLASSIFIER_MIN_PAPR", 7.0),
+            high_band_ratio=getattr(config, "SPIKE_CLASSIFIER_HIGH_BAND_RATIO", 0.30),
+            max_high_band_fraction=getattr(config, "SPIKE_CLASSIFIER_MAX_HIGH_BAND_FRAC", 0.38),
         )
 
-        # Hybrid Stage 1 Detector + Coherent Physics Fusion
-        has_sig_raw = bool(det_info["has_signal"])
+        # Correlation-Spike Signal vs Noise Classifier Verdict
         papr_raw = float(det_info["papr"])
-        has_signal_override = None
-        if has_sig_raw and detector_loaded and detector_pred == 0 and detector_confidence < 0.25 and papr_raw < 8.0:
-            logger.info(
-                "Stage 1 Detector classified %s as Noise Only (Conf %.1f%%, PAPR %.2f). Overriding weak correlation trigger.",
-                base_name, (1.0 - detector_confidence) * 100.0, papr_raw
-            )
-            has_signal_override = False
+        spike_cls = det_info.get("spike_cls", {})
+        detector_pred = int(spike_cls.get("pred", 1 if det_info["has_signal"] else 0))
+        detector_confidence = float(spike_cls.get("confidence", 0.0))
+        detector_verdict = str(spike_cls.get("verdict", "Signal Present" if detector_pred == 1 else "Noise Only"))
+        logger.info("Correlation Spike Classifier: %s", detector_verdict)
 
         eval_res = calibrate_and_evaluate_trial_output(
             raw_signal=eval_signal,
@@ -417,7 +385,7 @@ def run_pipeline(
             det_raw=det_info,
             cfg=config,
             fs=fs_sig,
-            has_signal_override=has_signal_override,
+            has_signal_override=None,
             apply_gating=getattr(config, "INFERENCE_ADAPTIVE_GATING", True),
             apply_calibration=getattr(config, "CORRELATION_PEAK_CALIBRATION", True),
             fixed_pw_locked=(fixed_pw is not None),
@@ -447,8 +415,8 @@ def run_pipeline(
 
         if has_signal and best_pw is not None:
             logger.info(
-                "LFM Correlation Pulse Detected! Peak Power %.3e > Threshold %.1e | PW: %.0f ms (%s, RMS dur: %.1f ms)",
-                p_raw_val, threshold, detected_pw_ms, pulse_width_source, rms_dur_ms
+                "LFM Correlation Pulse Detected! Peak Power %.3e > Threshold %.1e | PW: %.0f ms (%s, RMS dur: %.1f ms) | Protected Clusters: %d",
+                p_raw_val, threshold, detected_pw_ms, pulse_width_source, rms_dur_ms, eval_res.get("n_protected_clusters", 1)
             )
             logger.info(
                 "Acoustic span: sample %d to %d (duration: %.1f ms) | Bin %d -> %d (Delta: %d) | Power %.3e -> %.3e (boost %.2fx, %+.2f dB)",
@@ -459,19 +427,33 @@ def run_pipeline(
             )
         else:
             logger.warning(
-                "NO SIGNAL DETECTED in %s (Detector: %s | Max Correlation Peak %.3e, PAPR %.2f). Treating as pure noise.",
+                "NO SIGNAL DETECTED in %s (%s | Max Correlation Peak %.3e, PAPR %.2f). Treating as pure noise.",
                 base_name, detector_verdict, p_raw_val, papr_raw
             )
 
         logger.info("Estimated SNR Gain: %+.2f dB (In: %.2f dB, Out: %.2f dB)", snr_improvement, snr_in_db, snr_out_db)
     else:
+        fs_sig = config.SAMPLE_RATE
+        f_s = 21000.0
+        f_e = 23500.0
+        dur = 0.025
+        p_raw, idx_raw, corr_raw = compute_matched_filter_peak(raw_signal, fs=fs_sig, duration=dur, f_start=f_s, f_end=f_e)
+        spike_cls = classify_signal_vs_noise_from_correlation(
+            np.abs(corr_raw) ** 2,
+            threshold=0.0,
+            min_dominance_ratio=getattr(config, "SPIKE_CLASSIFIER_MIN_DOMINANCE", 4.5),
+            min_papr=getattr(config, "SPIKE_CLASSIFIER_MIN_PAPR", 7.0),
+            high_band_ratio=getattr(config, "SPIKE_CLASSIFIER_HIGH_BAND_RATIO", 0.30),
+            max_high_band_fraction=getattr(config, "SPIKE_CLASSIFIER_MAX_HIGH_BAND_FRAC", 0.38),
+        )
+        has_signal = bool(spike_cls["has_signal"])
+        detector_pred = int(spike_cls["pred"])
+        detector_confidence = float(spike_cls["confidence"])
+        detector_verdict = str(spike_cls["verdict"])
+        logger.info("Correlation Spike Classifier: %s", detector_verdict)
+
         target_boost = getattr(config, "CORRELATION_PEAK_BOOST_TARGET", 1.181)
         if getattr(config, "CORRELATION_PEAK_CALIBRATION", True):
-            fs_sig = config.SAMPLE_RATE
-            f_s = 21000.0
-            f_e = 23500.0
-            dur = 0.025
-            p_raw, idx_raw, _ = compute_matched_filter_peak(raw_signal, fs=fs_sig, duration=dur, f_start=f_s, f_end=f_e)
             _, _, corr_den = compute_matched_filter_peak(denoised_signal, fs=fs_sig, duration=dur, f_start=f_s, f_end=f_e)
 
             idx_global = int(np.argmax(np.abs(corr_den)))
