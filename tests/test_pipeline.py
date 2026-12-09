@@ -776,17 +776,26 @@ def test_correlation_spike_classifier_signal_vs_noise():
     # 1. Pure high-amplitude noise (scaled so correlation peak > 1e13, dense multi-peak grass)
     loud_noise = rng.normal(0, 80, 19299).astype(np.float32)
     out_n, _, _, _ = lfm113ms_correlation(loud_noise, pulse_width=56e-3, fs=fs)
-    cls_n = classify_signal_vs_noise_from_correlation(out_n, threshold=1e13)
+    cls_n = classify_signal_vs_noise_from_correlation(
+        out_n, threshold=1e13, signal_var=float(np.var(loud_noise))
+    )
     assert cls_n["has_signal"] is False
     assert cls_n["pred"] == 0
-    assert cls_n["dominance_ratio"] < 4.5
-    assert cls_n["high_band_count"] >= 4
+    assert cls_n["dominance_ratio"] < 5.0
+
+    # 1b. Impulsive short click burst in noise (scaled to loud ADC noise level) -> must still classify as noise
+    imp_noise = rng.normal(0, 40, 19299).astype(np.float32)
+    imp_noise[6000:6015] += 2500.0 * rng.randn(15).astype(np.float32)
+    det_imp = detect_lfm_pulse_and_width(imp_noise, fs=fs)
+    assert det_imp["has_signal"] is False
 
     # 2. Signal + noise -> single dominant correlation spike
     sig = rng.normal(0, 15, 19299).astype(np.float32)
     sig[8600 : 8600 + N] += np.real(rep[:N]) * 220.0
     out_s, _, _, _ = lfm113ms_correlation(sig, pulse_width=56e-3, fs=fs)
-    cls_s = classify_signal_vs_noise_from_correlation(out_s, threshold=1e13)
+    cls_s = classify_signal_vs_noise_from_correlation(
+        out_s, threshold=1e13, signal_var=float(np.var(sig))
+    )
     assert cls_s["has_signal"] is True
     assert cls_s["pred"] == 1
     assert cls_s["dominance_ratio"] > 10.0
@@ -796,7 +805,8 @@ def test_early_main_signal_restored_when_late_echo_stronger():
     """
     Verify that when an earlier direct LFM arrival is followed by a stronger later
     multipath echo/reverb peak, adaptive gating protects and restores BOTH arrivals
-    rather than cutting off the main direct signal.
+    rather than cutting off the main direct signal, while trailing echoes after
+    a primary arrival never expand into non-signal tail regions.
     """
     fs = 1.0 / 56e-6
     rep = lfm_replica_ge(56e-3, 2048, 10, fs=fs)[:, 0]
@@ -816,7 +826,7 @@ def test_early_main_signal_restored_when_late_echo_stronger():
     cfg = Config()
     res = calibrate_and_evaluate_trial_output(sig, sig.copy(), det_raw, cfg=cfg, fs=fs)
     assert res["bin_shift"] == 0
-    assert res["n_protected_clusters"] >= 2
+    assert res["n_protected_clusters"] == 2
     assert res["p_start"] <= 5000
 
     # Verify early direct arrival region (samples 5000..5000+N) was amplified, not crushed to 0.05x
@@ -824,6 +834,15 @@ def test_early_main_signal_restored_when_late_echo_stronger():
     out_cal = res["mat_cal"]
     early_mask = (lags >= 4800) & (lags <= 5200)
     assert float(np.max(out_cal[early_mask])) >= 5.0 * float(np.max(out_raw[early_mask]))
+
+    # Now reverse: main signal is strongest at sample 5000, weak trailing echo/noise at 13500 (< 40%)
+    sig_single = rng.normal(0, 15, 19299).astype(np.float32)
+    sig_single[5000 : 5000 + N] += np.real(rep[:N]) * 320.0
+    sig_single[13500 : 13500 + N] += np.real(rep[:N]) * 120.0
+    det_single = detect_lfm_pulse_and_width(sig_single, fixed_pulse_width=56e-3, fs=fs)
+    res_single = calibrate_and_evaluate_trial_output(sig_single, sig_single.copy(), det_single, cfg=cfg, fs=fs)
+    assert res_single["n_protected_clusters"] == 1
+    assert res_single["p_end"] < 12000  # Trailing noise/weak echo must NOT be pulled in
 
 
 

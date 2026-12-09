@@ -228,8 +228,8 @@ class BatchCorrelationAnalyzer:
         self.detector_loaded = False
         logger.info(
             "Using Correlation-Spike Signal vs Noise Classifier (Min Dom: %.1fx, Min PAPR: %.1f, Peak Thr: %.1e).",
-            getattr(self.config, "SPIKE_CLASSIFIER_MIN_DOMINANCE", 4.5),
-            getattr(self.config, "SPIKE_CLASSIFIER_MIN_PAPR", 7.0),
+            getattr(self.config, "SPIKE_CLASSIFIER_MIN_DOMINANCE", 5.0),
+            getattr(self.config, "SPIKE_CLASSIFIER_MIN_PAPR", 7.5),
             self.threshold,
         )
 
@@ -274,10 +274,11 @@ class BatchCorrelationAnalyzer:
             fs=self.fs,
             precomputed_ffts=self.c_rep_ffts,
             fixed_pulse_width=fixed_pw,
-            min_dominance_ratio=getattr(self.config, "SPIKE_CLASSIFIER_MIN_DOMINANCE", 4.5),
-            min_papr=getattr(self.config, "SPIKE_CLASSIFIER_MIN_PAPR", 7.0),
+            min_dominance_ratio=getattr(self.config, "SPIKE_CLASSIFIER_MIN_DOMINANCE", 5.0),
+            min_papr=getattr(self.config, "SPIKE_CLASSIFIER_MIN_PAPR", 7.5),
             high_band_ratio=getattr(self.config, "SPIKE_CLASSIFIER_HIGH_BAND_RATIO", 0.30),
             max_high_band_fraction=getattr(self.config, "SPIKE_CLASSIFIER_MAX_HIGH_BAND_FRAC", 0.38),
+            min_coh_gain=getattr(self.config, "SPIKE_CLASSIFIER_MIN_COH_GAIN", 48000.0),
         )
         spike_cls = det_raw.get("spike_cls", {})
         det_pred = int(spike_cls.get("pred", 1 if det_raw.get("has_signal", False) else 0))
@@ -374,10 +375,11 @@ class BatchCorrelationAnalyzer:
                 fs=self.fs,
                 precomputed_ffts=self.c_rep_ffts,
                 fixed_pulse_width=fixed_pw,
-                min_dominance_ratio=getattr(self.config, "SPIKE_CLASSIFIER_MIN_DOMINANCE", 4.5),
-                min_papr=getattr(self.config, "SPIKE_CLASSIFIER_MIN_PAPR", 7.0),
+                min_dominance_ratio=getattr(self.config, "SPIKE_CLASSIFIER_MIN_DOMINANCE", 5.0),
+                min_papr=getattr(self.config, "SPIKE_CLASSIFIER_MIN_PAPR", 7.5),
                 high_band_ratio=getattr(self.config, "SPIKE_CLASSIFIER_HIGH_BAND_RATIO", 0.30),
                 max_high_band_fraction=getattr(self.config, "SPIKE_CLASSIFIER_MAX_HIGH_BAND_FRAC", 0.38),
+                min_coh_gain=getattr(self.config, "SPIKE_CLASSIFIER_MIN_COH_GAIN", 48000.0),
             )
 
         spike_cls = det_raw.get("spike_cls", {})

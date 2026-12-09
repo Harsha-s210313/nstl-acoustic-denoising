@@ -365,10 +365,11 @@ def run_pipeline(
             tgt_rel_vel=10,
             fs=fs_sig,
             fixed_pulse_width=fixed_pw,
-            min_dominance_ratio=getattr(config, "SPIKE_CLASSIFIER_MIN_DOMINANCE", 4.5),
-            min_papr=getattr(config, "SPIKE_CLASSIFIER_MIN_PAPR", 7.0),
+            min_dominance_ratio=getattr(config, "SPIKE_CLASSIFIER_MIN_DOMINANCE", 5.0),
+            min_papr=getattr(config, "SPIKE_CLASSIFIER_MIN_PAPR", 7.5),
             high_band_ratio=getattr(config, "SPIKE_CLASSIFIER_HIGH_BAND_RATIO", 0.30),
             max_high_band_fraction=getattr(config, "SPIKE_CLASSIFIER_MAX_HIGH_BAND_FRAC", 0.38),
+            min_coh_gain=getattr(config, "SPIKE_CLASSIFIER_MIN_COH_GAIN", 48000.0),
         )
 
         # Correlation-Spike Signal vs Noise Classifier Verdict
@@ -441,10 +442,11 @@ def run_pipeline(
         spike_cls = classify_signal_vs_noise_from_correlation(
             np.abs(corr_raw) ** 2,
             threshold=0.0,
-            min_dominance_ratio=getattr(config, "SPIKE_CLASSIFIER_MIN_DOMINANCE", 4.5),
-            min_papr=getattr(config, "SPIKE_CLASSIFIER_MIN_PAPR", 7.0),
+            min_dominance_ratio=getattr(config, "SPIKE_CLASSIFIER_MIN_DOMINANCE", 5.0),
+            min_papr=getattr(config, "SPIKE_CLASSIFIER_MIN_PAPR", 7.5),
             high_band_ratio=getattr(config, "SPIKE_CLASSIFIER_HIGH_BAND_RATIO", 0.30),
             max_high_band_fraction=getattr(config, "SPIKE_CLASSIFIER_MAX_HIGH_BAND_FRAC", 0.38),
+            min_coh_gain=getattr(config, "SPIKE_CLASSIFIER_MIN_COH_GAIN", 48000.0),
         )
         has_signal = bool(spike_cls["has_signal"])
         detector_pred = int(spike_cls["pred"])
