@@ -1,6 +1,31 @@
-# Data and output directories
+# Data, model checkpoints, and output directories
 data/
+models/
+*.pth
 inference_output/
+
+# Local-only workspace files excluded from GitHub
+figures/
+presentation_assets/
+report_generator/
+tests/
+conftest.py
+test_*.py
+verify_fresh_weights.py
+build_*.py
+convert_*.ps1
+detector*.py
+diagnose_dat.py
+extractor.py
+signal_extractor.py
+generate_*.py
+run_batch_analysis*
+NSTL_Acoustic_*
+PROJECT_REPORT*
+remote_report.docx
+report.tex
+report.txt
+report_v6*
 
 # Python cache and build artifacts
 __pycache__/
