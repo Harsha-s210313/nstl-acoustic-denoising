@@ -61,15 +61,12 @@ from config import Config, default_config
 from utils import (
     load_dat_file,
     save_dat_file,
-    lfm113ms_correlation,
     precompute_lfm_replica_fft,
     detect_lfm_pulse_and_width,
     calibrate_and_evaluate_trial_output,
-    estimate_pulse_width_rms,
     parse_pulse_width_value,
-    load_nvram_pulse_widths,
     load_pulse_width_excel,
-    lookup_nvram_pulse_width,
+    lookup_pulse_width_excel,
     auto_discover_pulse_width_excel,
     resolve_pri_pulse_width_consensus,
     apply_bandpass_filter,
@@ -157,39 +154,15 @@ def discover_pri_folders(data_dir: str) -> Dict[str, List[str]]:
     return pri_dict
 
 
-def resolve_detector_checkpoint(cfg: Config, explicit_path: Optional[str] = None) -> Optional[str]:
-    """Find Stage 1 SignalDetectorCNN weights if available."""
-    candidates = []
-    if explicit_path:
-        candidates.append(explicit_path)
-    det_path = getattr(cfg, "DETECTOR_CHECKPOINT", "models/detector_best.pth")
-    if det_path:
-        candidates.append(det_path)
-        candidates.append(os.path.join(SCRIPT_DIR, det_path))
-        candidates.append(os.path.join(SCRIPT_DIR, "models", os.path.basename(det_path)))
-        candidates.append(os.path.join(SCRIPT_DIR, os.path.basename(det_path)))
-
-    for cand in candidates:
-        if cand and os.path.isfile(cand):
-            return os.path.abspath(cand)
-    return None
-
-
-def auto_discover_nvram_file(data_dir: str) -> Optional[str]:
-    """Auto-discover a 2-column Excel/CSV pulse-width sheet inside data_dir or its parent folder."""
-    return auto_discover_pulse_width_excel(data_dir)
-
-
 class BatchCorrelationAnalyzer:
     """
-    High-throughput batch processor for Stage 1 Detection + MATLAB matched-filter correlation analysis.
-    Evaluates both Raw and Denoised acoustic signals across thousands of channel files.
+    High-throughput batch processor for U-Net denoising + MATLAB matched-filter correlation analysis.
+    Evaluates both Raw and Denoised acoustic signals across channel files.
     """
 
     def __init__(
         self,
         checkpoint_path: Optional[str] = None,
-        detector_checkpoint: Optional[str] = None,
         device: Optional[str] = None,
         cfg: Optional[Config] = None,
         boost_target: float = 1.1810,
@@ -221,17 +194,6 @@ class BatchCorrelationAnalyzer:
             )
             for pw in self.candidate_pws
         }
-        self.c_rep_fft = self.c_rep_ffts[56e-3]  # legacy fallback
-
-        # Correlation-Spike Signal vs Noise Classifier is computed from the matched-filter correlation plot
-        self.detector_model = None
-        self.detector_loaded = False
-        logger.info(
-            "Using Correlation-Spike Signal vs Noise Classifier (Min Dom: %.1fx, Min PAPR: %.1f, Peak Thr: %.1e).",
-            getattr(self.config, "SPIKE_CLASSIFIER_MIN_DOMINANCE", 5.0),
-            getattr(self.config, "SPIKE_CLASSIFIER_MIN_PAPR", 7.5),
-            self.threshold,
-        )
 
         # Load U-Net denoiser model once
         self.ckpt_path = resolve_model_checkpoint(self.config, checkpoint_path)
@@ -260,8 +222,7 @@ class BatchCorrelationAnalyzer:
         fixed_pw: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
-        Lightweight Pass 1 scan on a channel: loads signal, runs multi-pulse LFM correlation
-        with correlation-spike Signal vs Noise classification & safe RMS window estimation.
+        Lightweight Pass 1 scan on a channel: loads signal and runs multi-pulse LFM correlation.
         """
         raw_signal = load_dat_file(file_path)
         det_raw = detect_lfm_pulse_and_width(
@@ -274,22 +235,10 @@ class BatchCorrelationAnalyzer:
             fs=self.fs,
             precomputed_ffts=self.c_rep_ffts,
             fixed_pulse_width=fixed_pw,
-            min_dominance_ratio=getattr(self.config, "SPIKE_CLASSIFIER_MIN_DOMINANCE", 5.0),
-            min_papr=getattr(self.config, "SPIKE_CLASSIFIER_MIN_PAPR", 7.5),
-            high_band_ratio=getattr(self.config, "SPIKE_CLASSIFIER_HIGH_BAND_RATIO", 0.30),
-            max_high_band_fraction=getattr(self.config, "SPIKE_CLASSIFIER_MAX_HIGH_BAND_FRAC", 0.38),
-            min_coh_gain=getattr(self.config, "SPIKE_CLASSIFIER_MIN_COH_GAIN", 48000.0),
         )
-        spike_cls = det_raw.get("spike_cls", {})
-        det_pred = int(spike_cls.get("pred", 1 if det_raw.get("has_signal", False) else 0))
-        det_conf = float(spike_cls.get("confidence", 0.0))
-        det_verdict = str(spike_cls.get("verdict", "Signal Present" if det_pred == 1 else "Noise Only"))
         return {
             "raw_signal": raw_signal,
             "det_raw": det_raw,
-            "det_pred": det_pred,
-            "det_conf": det_conf,
-            "det_verdict": det_verdict,
         }
 
     def process_channel_file(
@@ -303,7 +252,7 @@ class BatchCorrelationAnalyzer:
     ) -> Dict[str, Any]:
         """
         Denoise a single channel file and compute matched-filter correlation metrics for both input and output.
-        Uses unified PRI pulse width (NVRAM / PRI Consensus / Auto) and protects multi-velocity arrivals
+        Uses unified PRI pulse width (Excel / PRI Consensus / Auto) and protects multi-velocity arrivals
         so zero bin shift and zero IndexError are guaranteed.
         """
         file_name = os.path.basename(file_path)
@@ -331,7 +280,7 @@ class BatchCorrelationAnalyzer:
                 "status": "EMPTY_FILE",
             }
 
-        # 1. Multi-Pulse Width Detection & Correlation-Spike Classification (>= 10^13)
+        # 1. Multi-Pulse Width Detection via LFM Correlation (>= 10^13)
         det_raw = None
         if cached_scan is not None and "det_raw" in cached_scan:
             cand_det = cached_scan["det_raw"]
@@ -340,11 +289,7 @@ class BatchCorrelationAnalyzer:
                 if fixed_pw is not None:
                     # Re-bind selected pulse width cleanly from cached pw_results
                     chosen = det_raw["pw_results"][fixed_pw]
-                    chosen_cls = chosen.get("spike_cls", det_raw.get("spike_cls", {}))
-                    chosen_has_sig = bool(chosen_cls.get("has_signal", det_raw.get("has_signal", False)))
-                    rms_pw_est, rms_dur_ms, rms_contrast, l_rms, r_rms = estimate_pulse_width_rms(
-                        raw_signal, fs=self.fs, center_sample=int(chosen["peak_sample"]) if chosen_has_sig else None
-                    )
+                    chosen_has_sig = (chosen["peak_power"] > self.threshold) if self.threshold > 0 else (chosen["peak_power"] > 0.0)
                     det_raw = {
                         **det_raw,
                         "has_signal": chosen_has_sig,
@@ -357,11 +302,6 @@ class BatchCorrelationAnalyzer:
                         "papr": chosen["papr"],
                         "correlation_output": chosen["out"],
                         "lags": chosen["lags"],
-                        "rms_pw": rms_pw_est,
-                        "rms_duration_ms": rms_dur_ms,
-                        "rms_contrast": rms_contrast,
-                        "rms_bounds": (l_rms, r_rms),
-                        "spike_cls": chosen_cls,
                     }
 
         if det_raw is None:
@@ -375,17 +315,7 @@ class BatchCorrelationAnalyzer:
                 fs=self.fs,
                 precomputed_ffts=self.c_rep_ffts,
                 fixed_pulse_width=fixed_pw,
-                min_dominance_ratio=getattr(self.config, "SPIKE_CLASSIFIER_MIN_DOMINANCE", 5.0),
-                min_papr=getattr(self.config, "SPIKE_CLASSIFIER_MIN_PAPR", 7.5),
-                high_band_ratio=getattr(self.config, "SPIKE_CLASSIFIER_HIGH_BAND_RATIO", 0.30),
-                max_high_band_fraction=getattr(self.config, "SPIKE_CLASSIFIER_MAX_HIGH_BAND_FRAC", 0.38),
-                min_coh_gain=getattr(self.config, "SPIKE_CLASSIFIER_MIN_COH_GAIN", 48000.0),
             )
-
-        spike_cls = det_raw.get("spike_cls", {})
-        det_pred = int(spike_cls.get("pred", 1 if det_raw.get("has_signal", False) else 0))
-        det_conf = float(spike_cls.get("confidence", 0.0))
-        det_verdict = str(spike_cls.get("verdict", "Signal Present" if det_pred == 1 else "Noise Only"))
 
         has_signal = bool(det_raw["has_signal"])
         best_pw = det_raw["best_candidate_pw"] or fixed_pw or 56e-3
@@ -396,14 +326,6 @@ class BatchCorrelationAnalyzer:
         raw_peak_sample = int(det_raw["peak_sample"])
         raw_peak_time_ms = float(raw_peak_sample / self.fs * 1000.0)
         raw_papr = float(det_raw["papr"])
-
-        # Safe RMS window length estimation (never raises IndexError)
-        rms_pw_est = det_raw.get("rms_pw")
-        rms_dur_ms = float(det_raw.get("rms_duration_ms", 0.0))
-        rms_contrast = float(det_raw.get("rms_contrast", 1.0))
-        l_rms, r_rms = det_raw.get("rms_bounds", (0, 0))
-
-        detected_pw_str = f"{best_pw * 1000:.0f}ms" if has_signal else "None (Noise)"
 
         # 2. Denoise with U-Net
         norm_in, mean_val, std_val = normalize_signal(raw_signal)
@@ -421,10 +343,6 @@ class BatchCorrelationAnalyzer:
             denoised_signal[:6] = 0.0
 
         # 4 & 5 & 6 & 7. Unified Soft Gating, Maximum-Safe Zero-Shift Calibration, Output Correlation & SNR
-        has_signal_override = None
-        if bool(det_raw["has_signal"]) and not has_signal:
-            has_signal_override = False
-
         eval_res = calibrate_and_evaluate_trial_output(
             raw_signal=raw_signal,
             denoised_bpf=denoised_signal,
@@ -432,7 +350,6 @@ class BatchCorrelationAnalyzer:
             cfg=self.config,
             fs=self.fs,
             c_rep_fft=c_fft_best,
-            has_signal_override=has_signal_override,
             apply_gating=getattr(self.config, "INFERENCE_ADAPTIVE_GATING", True),
             apply_calibration=getattr(self.config, "CORRELATION_PEAK_CALIBRATION", True),
             fixed_pw_locked=(fixed_pw is not None),
@@ -485,12 +402,9 @@ class BatchCorrelationAnalyzer:
             "pri_folder": pri_name,
             "channel_file": file_name,
             "file_length": n_samples,
-            "detector_verdict": det_verdict,
-            "detector_conf_pct": round(det_conf * 100.0, 1),
             "has_signal": has_signal,
             "detected_pulse_width": detected_pw_str,
             "pw_source": pw_source if has_signal else "N/A",
-            "rms_dur_ms": round(rms_dur_ms, 1),
             # Raw Matched Filter
             "raw_peak_power": raw_peak_pow,
             "raw_peak_bin": raw_peak_bin,
@@ -658,11 +572,9 @@ def save_reports_to_excel(
             "PRI Folder",
             "Channel File",
             "Length (Samples)",
-            "Correlation Spike Classifier",
             "Has Signal (Peak > 10^13)",
             "Detected Pulse Width",
             "PW Source",
-            "RMS Dur (ms)",
             "Raw Peak Power",
             "Raw Peak Bin (X)",
             "Raw Peak Sample",
@@ -698,57 +610,55 @@ def save_reports_to_excel(
                 ws_det.cell(row=r_idx, column=1, value=r["pri_folder"])
                 ws_det.cell(row=r_idx, column=2, value=r["channel_file"])
                 ws_det.cell(row=r_idx, column=3, value=r["file_length"])
-                ws_det.cell(row=r_idx, column=4, value=r.get("detector_verdict", "N/A")).alignment = Alignment(horizontal="center")
 
                 has_sig = r.get("has_signal", True)
-                c5_sig = ws_det.cell(row=r_idx, column=5, value="YES" if has_sig else "NO (Noise)")
-                c5_sig.fill = pass_fill if has_sig else warn_fill
-                c5_sig.alignment = Alignment(horizontal="center")
+                c4_sig = ws_det.cell(row=r_idx, column=4, value="YES" if has_sig else "NO (Noise)")
+                c4_sig.fill = pass_fill if has_sig else warn_fill
+                c4_sig.alignment = Alignment(horizontal="center")
 
-                c6_pw = ws_det.cell(row=r_idx, column=6, value=r.get("detected_pulse_width", "N/A"))
-                c6_pw.alignment = Alignment(horizontal="center")
-                ws_det.cell(row=r_idx, column=7, value=r.get("pw_source", "Auto")).alignment = Alignment(horizontal="center")
-                ws_det.cell(row=r_idx, column=8, value=r.get("rms_dur_ms", 0.0))
+                c5_pw = ws_det.cell(row=r_idx, column=5, value=r.get("detected_pulse_width", "N/A"))
+                c5_pw.alignment = Alignment(horizontal="center")
+                ws_det.cell(row=r_idx, column=6, value=r.get("pw_source", "Auto")).alignment = Alignment(horizontal="center")
 
-                c9 = ws_det.cell(row=r_idx, column=9, value=r["raw_peak_power"])
-                c9.number_format = "0.000E+00"
-                ws_det.cell(row=r_idx, column=10, value=r["raw_peak_bin"])
-                ws_det.cell(row=r_idx, column=11, value=r["raw_peak_sample"])
-                ws_det.cell(row=r_idx, column=12, value=r["raw_peak_time_ms"])
-                ws_det.cell(row=r_idx, column=13, value=r["raw_papr"])
+                c7 = ws_det.cell(row=r_idx, column=7, value=r["raw_peak_power"])
+                c7.number_format = "0.000E+00"
+                ws_det.cell(row=r_idx, column=8, value=r["raw_peak_bin"])
+                ws_det.cell(row=r_idx, column=9, value=r["raw_peak_sample"])
+                ws_det.cell(row=r_idx, column=10, value=r["raw_peak_time_ms"])
+                ws_det.cell(row=r_idx, column=11, value=r["raw_papr"])
 
-                c14 = ws_det.cell(row=r_idx, column=14, value=r["den_peak_power"])
-                c14.number_format = "0.000E+00"
-                ws_det.cell(row=r_idx, column=15, value=r["den_peak_bin"])
-                ws_det.cell(row=r_idx, column=16, value=r["den_peak_sample"])
-                ws_det.cell(row=r_idx, column=17, value=r["den_peak_time_ms"])
-                ws_det.cell(row=r_idx, column=18, value=r["den_papr"])
+                c12 = ws_det.cell(row=r_idx, column=12, value=r["den_peak_power"])
+                c12.number_format = "0.000E+00"
+                ws_det.cell(row=r_idx, column=13, value=r["den_peak_bin"])
+                ws_det.cell(row=r_idx, column=14, value=r["den_peak_sample"])
+                ws_det.cell(row=r_idx, column=15, value=r["den_peak_time_ms"])
+                ws_det.cell(row=r_idx, column=16, value=r["den_papr"])
 
-                ws_det.cell(row=r_idx, column=19, value=r["peak_ratio"]).number_format = "0.0000"
-                ws_det.cell(row=r_idx, column=20, value=r["boost_db"]).number_format = "+0.00"
+                ws_det.cell(row=r_idx, column=17, value=r["peak_ratio"]).number_format = "0.0000"
+                ws_det.cell(row=r_idx, column=18, value=r["boost_db"]).number_format = "+0.00"
 
-                c21 = ws_det.cell(row=r_idx, column=21, value=r["bin_shift"])
-                c21.number_format = "+0;-0;0"
-                ws_det.cell(row=r_idx, column=22, value=r["sample_shift"])
-                ws_det.cell(row=r_idx, column=23, value=r["time_shift_ms"])
+                c19 = ws_det.cell(row=r_idx, column=19, value=r["bin_shift"])
+                c19.number_format = "+0;-0;0"
+                ws_det.cell(row=r_idx, column=20, value=r["sample_shift"])
+                ws_det.cell(row=r_idx, column=21, value=r["time_shift_ms"])
 
-                c24 = ws_det.cell(row=r_idx, column=24, value=r["zero_shift_status"])
-                c24.fill = pass_fill if r["bin_shift"] == 0 and has_sig else (warn_fill if has_sig else PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid"))
-                c24.alignment = Alignment(horizontal="center")
+                c22 = ws_det.cell(row=r_idx, column=22, value=r["zero_shift_status"])
+                c22.fill = pass_fill if r["bin_shift"] == 0 and has_sig else (warn_fill if has_sig else PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid"))
+                c22.alignment = Alignment(horizontal="center")
 
-                c25 = ws_det.cell(row=r_idx, column=25, value=r["no_attenuation_status"])
-                c25.fill = pass_fill if r["peak_ratio"] >= 1.0 and has_sig else (warn_fill if has_sig else PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid"))
-                c25.alignment = Alignment(horizontal="center")
+                c23 = ws_det.cell(row=r_idx, column=23, value=r["no_attenuation_status"])
+                c23.fill = pass_fill if r["peak_ratio"] >= 1.0 and has_sig else (warn_fill if has_sig else PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid"))
+                c23.alignment = Alignment(horizontal="center")
 
-                ws_det.cell(row=r_idx, column=26, value=r["snr_in_db"])
-                ws_det.cell(row=r_idx, column=27, value=r["snr_out_db"])
-                ws_det.cell(row=r_idx, column=28, value=r["snr_gain_db"]).number_format = "+0.00"
-                c29_st = ws_det.cell(row=r_idx, column=29, value=r["status"])
-                c29_st.fill = pass_fill if has_sig else PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
+                ws_det.cell(row=r_idx, column=24, value=r["snr_in_db"])
+                ws_det.cell(row=r_idx, column=25, value=r["snr_out_db"])
+                ws_det.cell(row=r_idx, column=26, value=r["snr_gain_db"]).number_format = "+0.00"
+                c27_st = ws_det.cell(row=r_idx, column=27, value=r["status"])
+                c27_st.fill = pass_fill if has_sig else PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
             else:
                 ws_det.cell(row=r_idx, column=1, value=r.get("pri_folder", ""))
                 ws_det.cell(row=r_idx, column=2, value=r.get("channel_file", ""))
-                ws_det.cell(row=r_idx, column=29, value=r.get("status", "ERROR")).fill = warn_fill
+                ws_det.cell(row=r_idx, column=27, value=r.get("status", "ERROR")).fill = warn_fill
 
         # Freeze top header pane on detailed sheet
         ws_det.freeze_panes = "A2"
@@ -867,9 +777,9 @@ def save_reports_to_docx(
 
         p_exec = doc.add_paragraph()
         p_exec.add_run(
-            f"This report presents the Correlation-Spike Signal Detection and matched-filter cross-correlation analysis of {total_ch} hydrophone channels "
+            f"This report presents the matched-filter cross-correlation analysis of {total_ch} hydrophone channels "
             f"across {len(pri_summaries)} PRI folders processed by the fine-tuned U-Net acoustic denoiser. "
-            f"Each channel was evaluated against the official NSTL Doppler replica algorithm (Lfm113ms.m, multi-pulse 28ms/56ms/113ms & NVRAM/PRI consensus, fs=17857.14 Hz) "
+            f"Each channel was evaluated against the official NSTL Doppler replica algorithm (Lfm113ms.m, multi-pulse 28ms/56ms/113ms & Excel/PRI consensus, fs=17857.14 Hz) "
             f"to verify that zero temporal lag/range-bin shift occurs and that correlation peak power is preserved and boosted.\n\n"
         )
 
@@ -916,11 +826,9 @@ def run_batch_analysis(
     data_dir: str,
     output_dir: str = "batch_pri_results",
     model_path: Optional[str] = None,
-    detector_checkpoint: Optional[str] = None,
     device: Optional[str] = None,
     save_denoised: bool = False,
     boost_target: float = 1.1810,
-    nvram_path: Optional[str] = None,
     excel_path: Optional[str] = None,
     pulse_width: Optional[float] = None,
 ) -> Dict[str, Any]:
@@ -953,9 +861,7 @@ def run_batch_analysis(
     explicit_pw = parse_pulse_width_value(pulse_width) if pulse_width is not None else None
     resolved_excel = (
         excel_path
-        or nvram_path
         or getattr(default_config, "PULSE_WIDTH_EXCEL_PATH", None)
-        or getattr(default_config, "NVRAM_FILE", None)
         or auto_discover_pulse_width_excel(data_dir)
     )
     pw_map = load_pulse_width_excel(resolved_excel) if resolved_excel else {}
@@ -969,7 +875,6 @@ def run_batch_analysis(
     # 2. Initialize Analyzer
     analyzer = BatchCorrelationAnalyzer(
         checkpoint_path=model_path,
-        detector_checkpoint=detector_checkpoint,
         device=device,
         boost_target=boost_target,
     )
@@ -986,7 +891,7 @@ def run_batch_analysis(
         logger.info("[%d/%d] Processing PRI Folder '%s' (%d channels)...", pri_idx, total_folders, pri_name, f_count)
 
         # Determine PRI-level pulse width strictly from CLI override or Excel sheet when available
-        excel_pw = lookup_nvram_pulse_width(pw_map, pri_name)
+        excel_pw = lookup_pulse_width_excel(pw_map, pri_name)
         pri_pw: Optional[float] = None
         pw_source = "Excel Sheet"
         cached_scans: Dict[str, Dict[str, Any]] = {}
@@ -1118,8 +1023,7 @@ def main():
     parser.add_argument("--data_dir", type=str, default=None, help="Root folder containing PRI subfolders (e.g. 'C:\\dat_files')")
     parser.add_argument("--output_dir", type=str, default="batch_pri_results", help="Destination folder for Excel/CSV/Word reports")
     parser.add_argument("--model", type=str, default=None, help="Path to U-Net model weights (.pth)")
-    parser.add_argument("--detector", type=str, default=None, help="Path to Stage 1 Detector model weights (.pth)")
-    parser.add_argument("--excel", "--nvram", dest="excel", type=str, default=None, help="Path to 2-column Excel/CSV sheet (PRI Name, Pulse Width) with header")
+    parser.add_argument("--excel", dest="excel", type=str, default=None, help="Path to 2-column Excel/CSV sheet (PRI Name, Pulse Width) with header")
     parser.add_argument("--pulse_width", type=float, default=None, help="Explicit pulse width override in ms (28, 56, or 113) for all PRIs")
     parser.add_argument("--device", type=str, default=None, help="Computation device ('cuda' or 'cpu')")
     parser.add_argument("--save_denoised", action="store_true", help="Save denoised .dat files to disk")
@@ -1157,7 +1061,7 @@ def main():
         sys.exit(1)
 
     if interactive_mode and not excel_path and args.pulse_width is None:
-        auto_xl = getattr(default_config, "PULSE_WIDTH_EXCEL_PATH", None) or getattr(default_config, "NVRAM_FILE", None) or auto_discover_pulse_width_excel(data_dir)
+        auto_xl = getattr(default_config, "PULSE_WIDTH_EXCEL_PATH", None) or auto_discover_pulse_width_excel(data_dir)
         xl_prompt = (
             f"Enter path to 2-column Pulse-Width Excel sheet [press Enter for '{auto_xl}']: "
             if auto_xl
@@ -1170,7 +1074,6 @@ def main():
         data_dir=data_dir,
         output_dir=args.output_dir,
         model_path=args.model,
-        detector_checkpoint=args.detector,
         device=args.device,
         save_denoised=args.save_denoised,
         boost_target=args.boost_target,

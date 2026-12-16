@@ -1,16 +1,15 @@
 """
 Inference engine for underwater acoustic signal denoising.
-Processes synthetic or trial recordings, performs active-region extraction,
-applies Stage 2 U-Net Denoiser, computes SNR metrics,
+Processes synthetic or trial recordings, applies Stage 2 U-Net Denoiser,
+identifies pulse width and signal region via LFM correlation, computes SNR metrics,
 and exports text .dat files and headless visual diagnostic plots.
 """
 
 import os
-import sys
 import glob
 import argparse
 import logging
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, Optional
 import numpy as np
 import torch
 
@@ -21,21 +20,14 @@ try:
         save_dat_file,
         normalize_signal,
         denormalize_signal,
-        extract_active_region,
         extract_noise_reference,
         apply_bandpass_filter,
         compute_matched_filter_peak,
-        lfm_replica_ge,
-        lfm113ms_correlation,
-        detect_pulse_via_lfm_correlation,
         detect_lfm_pulse_and_width,
-        classify_signal_vs_noise_from_correlation,
         calibrate_and_evaluate_trial_output,
-        estimate_pulse_width_rms,
         parse_pulse_width_value,
-        load_nvram_pulse_widths,
         load_pulse_width_excel,
-        lookup_nvram_pulse_width,
+        lookup_pulse_width_excel,
         auto_discover_pulse_width_excel,
         ensure_dir,
         to_tensor,
@@ -48,21 +40,14 @@ except (ImportError, ValueError):
         save_dat_file,
         normalize_signal,
         denormalize_signal,
-        extract_active_region,
         extract_noise_reference,
         apply_bandpass_filter,
         compute_matched_filter_peak,
-        lfm_replica_ge,
-        lfm113ms_correlation,
-        detect_pulse_via_lfm_correlation,
         detect_lfm_pulse_and_width,
-        classify_signal_vs_noise_from_correlation,
         calibrate_and_evaluate_trial_output,
-        estimate_pulse_width_rms,
         parse_pulse_width_value,
-        load_nvram_pulse_widths,
         load_pulse_width_excel,
-        lookup_nvram_pulse_width,
+        lookup_pulse_width_excel,
         auto_discover_pulse_width_excel,
         ensure_dir,
         to_tensor,
@@ -92,9 +77,7 @@ def run_pipeline(
     channel: Optional[str] = None,
     model_type: Optional[str] = None,
     checkpoint: Optional[str] = None,
-    detector_checkpoint: Optional[str] = None,
     pulse_width: Optional[float] = None,
-    nvram_path: Optional[str] = None,
     excel_path: Optional[str] = None,
     device: Optional[str] = None,
     cfg: Optional[Config] = None,
@@ -102,7 +85,7 @@ def run_pipeline(
     show_plot: bool = False,
 ) -> Dict[str, Any]:
     """
-    Execute full detection + denoising inference pipeline.
+    Execute full denoising and LFM correlation inference pipeline.
     """
     config = cfg or default_config
     config.validate()
@@ -202,16 +185,10 @@ def run_pipeline(
     clean_signal = None
 
     if is_trial:
-        if getattr(config, "INFERENCE_FULL_SEQUENCE", True):
-            eval_signal = raw_signal.copy()
-            w_ref = min(getattr(config, "TRIAL_NOISE_REF_WINDOW", 356), len(raw_signal))
-            noise_ref = extract_noise_reference(raw_signal, w_ref)
-            active_bounds = (0, len(raw_signal))
-        else:
-            ext_dict = extract_active_region(raw_signal, config, target_length=config.TRIAL_SIGNAL_LENGTH)
-            eval_signal = ext_dict["active"]
-            noise_ref = ext_dict["noise"]
-            active_bounds = (ext_dict["start"], ext_dict["end"])
+        eval_signal = raw_signal.copy()
+        w_ref = min(getattr(config, "TRIAL_NOISE_REF_WINDOW", 357), len(raw_signal))
+        noise_ref = extract_noise_reference(raw_signal, w_ref)
+        active_bounds = (0, len(raw_signal))
     else:
         if len(raw_signal) != config.SIGNAL_LENGTH:
             eval_signal = load_dat_file(input_path, expected_length=config.SIGNAL_LENGTH)
@@ -224,12 +201,7 @@ def run_pipeline(
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
 
-    # 3A. Correlation-Spike Signal vs Noise Classifier (replaces legacy 1D CNN detector)
-    detector_verdict = "Correlation Spike Classifier Pending"
-    detector_confidence = 0.0
-    detector_pred = 0
-
-    # 3B. Stage 2: U-Net Denoiser Evaluation
+    # 3. U-Net Denoiser Evaluation
 
     if checkpoint:
         unet_ckpt_path = checkpoint
@@ -310,8 +282,6 @@ def run_pipeline(
     best_pw = None
     detected_pw = None
     detected_pw_ms = 0.0
-    rms_dur_ms = 0.0
-    rms_contrast = 1.0
     pulse_width_source = "Auto (Multi-Replica)"
     mat_raw = None
     mat_cal = None
@@ -322,7 +292,7 @@ def run_pipeline(
     if is_trial:
         fs_sig = config.TRIAL_SAMPLE_RATE
 
-        # Resolve fixed pulse width strictly from explicit override, Config, or 2-column Excel/NVRAM sheet
+        # Resolve fixed pulse width strictly from explicit override, Config, or 2-column Excel sheet
         fixed_pw = None
         if pulse_width is not None:
             fixed_pw = parse_pulse_width_value(pulse_width)
@@ -335,15 +305,13 @@ def run_pipeline(
         else:
             pw_sheet = (
                 excel_path
-                or nvram_path
                 or getattr(config, "PULSE_WIDTH_EXCEL_PATH", None)
-                or getattr(config, "NVRAM_FILE", None)
                 or auto_discover_pulse_width_excel(input_path)
             )
             if pw_sheet and os.path.isfile(pw_sheet):
                 pw_map = load_pulse_width_excel(pw_sheet)
                 pri_hint = pri or os.path.basename(os.path.dirname(input_path))
-                fixed_pw = lookup_nvram_pulse_width(pw_map, pri_hint)
+                fixed_pw = lookup_pulse_width_excel(pw_map, pri_hint)
                 if fixed_pw is not None:
                     pulse_width_source = f"Excel Sheet ({pri_hint})"
                 else:
@@ -352,7 +320,7 @@ def run_pipeline(
                         pri_hint, pw_sheet
                     )
 
-        # Multi-pulse width detection (28 ms, 56 ms, 113 ms) & Correlation-Spike Classification (>= 10^13)
+        # Multi-pulse width detection (28 ms, 56 ms, 113 ms) via LFM correlation (>= 10^13)
         candidate_pws = getattr(config, "CANDIDATE_PULSE_WIDTHS", [28e-3, 56e-3, 113e-3])
         threshold = getattr(config, "CORRELATION_PEAK_THRESHOLD", 1e13)
 
@@ -365,20 +333,9 @@ def run_pipeline(
             tgt_rel_vel=10,
             fs=fs_sig,
             fixed_pulse_width=fixed_pw,
-            min_dominance_ratio=getattr(config, "SPIKE_CLASSIFIER_MIN_DOMINANCE", 5.0),
-            min_papr=getattr(config, "SPIKE_CLASSIFIER_MIN_PAPR", 7.5),
-            high_band_ratio=getattr(config, "SPIKE_CLASSIFIER_HIGH_BAND_RATIO", 0.30),
-            max_high_band_fraction=getattr(config, "SPIKE_CLASSIFIER_MAX_HIGH_BAND_FRAC", 0.38),
-            min_coh_gain=getattr(config, "SPIKE_CLASSIFIER_MIN_COH_GAIN", 48000.0),
         )
 
-        # Correlation-Spike Signal vs Noise Classifier Verdict
         papr_raw = float(det_info["papr"])
-        spike_cls = det_info.get("spike_cls", {})
-        detector_pred = int(spike_cls.get("pred", 1 if det_info["has_signal"] else 0))
-        detector_confidence = float(spike_cls.get("confidence", 0.0))
-        detector_verdict = str(spike_cls.get("verdict", "Signal Present" if detector_pred == 1 else "Noise Only"))
-        logger.info("Correlation Spike Classifier: %s", detector_verdict)
 
         eval_res = calibrate_and_evaluate_trial_output(
             raw_signal=eval_signal,
@@ -397,8 +354,6 @@ def run_pipeline(
         best_pw = eval_res["best_pw"]
         detected_pw = eval_res["detected_pw"]
         detected_pw_ms = float(eval_res["detected_pw_ms"])
-        rms_dur_ms = float(det_info.get("rms_duration_ms", 0.0))
-        rms_contrast = float(det_info.get("rms_contrast", 1.0))
 
         mat_raw = eval_res["mat_raw"]
         mat_cal = eval_res["mat_cal"]
@@ -416,8 +371,8 @@ def run_pipeline(
 
         if has_signal and best_pw is not None:
             logger.info(
-                "LFM Correlation Pulse Detected! Peak Power %.3e > Threshold %.1e | PW: %.0f ms (%s, RMS dur: %.1f ms) | Protected Clusters: %d",
-                p_raw_val, threshold, detected_pw_ms, pulse_width_source, rms_dur_ms, eval_res.get("n_protected_clusters", 1)
+                "LFM Correlation Pulse Detected! Peak Power %.3e > Threshold %.1e | PW: %.0f ms (%s) | Protected Clusters: %d",
+                p_raw_val, threshold, detected_pw_ms, pulse_width_source, eval_res.get("n_protected_clusters", 1)
             )
             logger.info(
                 "Acoustic span: sample %d to %d (duration: %.1f ms) | Bin %d -> %d (Delta: %d) | Power %.3e -> %.3e (boost %.2fx, %+.2f dB)",
@@ -428,8 +383,8 @@ def run_pipeline(
             )
         else:
             logger.warning(
-                "NO SIGNAL DETECTED in %s (%s | Max Correlation Peak %.3e, PAPR %.2f). Treating as pure noise.",
-                base_name, detector_verdict, p_raw_val, papr_raw
+                "NO SIGNAL ABOVE THRESHOLD in %s (Max Correlation Peak %.3e <= %.1e, PAPR %.2f).",
+                base_name, p_raw_val, threshold, papr_raw
             )
 
         logger.info("Estimated SNR Gain: %+.2f dB (In: %.2f dB, Out: %.2f dB)", snr_improvement, snr_in_db, snr_out_db)
@@ -438,21 +393,8 @@ def run_pipeline(
         f_s = 21000.0
         f_e = 23500.0
         dur = 0.025
-        p_raw, idx_raw, corr_raw = compute_matched_filter_peak(raw_signal, fs=fs_sig, duration=dur, f_start=f_s, f_end=f_e)
-        spike_cls = classify_signal_vs_noise_from_correlation(
-            np.abs(corr_raw) ** 2,
-            threshold=0.0,
-            min_dominance_ratio=getattr(config, "SPIKE_CLASSIFIER_MIN_DOMINANCE", 5.0),
-            min_papr=getattr(config, "SPIKE_CLASSIFIER_MIN_PAPR", 7.5),
-            high_band_ratio=getattr(config, "SPIKE_CLASSIFIER_HIGH_BAND_RATIO", 0.30),
-            max_high_band_fraction=getattr(config, "SPIKE_CLASSIFIER_MAX_HIGH_BAND_FRAC", 0.38),
-            min_coh_gain=getattr(config, "SPIKE_CLASSIFIER_MIN_COH_GAIN", 48000.0),
-        )
-        has_signal = bool(spike_cls["has_signal"])
-        detector_pred = int(spike_cls["pred"])
-        detector_confidence = float(spike_cls["confidence"])
-        detector_verdict = str(spike_cls["verdict"])
-        logger.info("Correlation Spike Classifier: %s", detector_verdict)
+        p_raw, idx_raw, _ = compute_matched_filter_peak(raw_signal, fs=fs_sig, duration=dur, f_start=f_s, f_end=f_e)
+        has_signal = bool(p_raw > 0)
 
         target_boost = getattr(config, "CORRELATION_PEAK_BOOST_TARGET", 1.181)
         if getattr(config, "CORRELATION_PEAK_CALIBRATION", True):
@@ -505,14 +447,7 @@ def run_pipeline(
     out_meta_path = os.path.join(config.INFERENCE_OUTPUT_DIR, f"{base_name}_meta.json")
     start, end = active_bounds
     act_len = end - start
-    if config.INFERENCE_RECONSTRUCT_FULL and len(raw_signal) > len(eval_signal) and act_len > 0:
-        out_signal = np.zeros_like(raw_signal)
-        valid_act_len = min(act_len, len(denoised_signal))
-        out_signal[start : start + valid_act_len] = denoised_signal[:valid_act_len]
-        reconstructed_full = True
-    else:
-        out_signal = denoised_signal[:len(raw_signal)]
-        reconstructed_full = False
+    out_signal = denoised_signal[:len(raw_signal)]
     save_dat_file(out_dat_path, out_signal)
     logger.info("Saved denoised output to: %s", out_dat_path)
 
@@ -522,15 +457,10 @@ def run_pipeline(
         "input_path": input_path,
         "output_dat": out_dat_path,
         "is_trial": is_trial,
-        "detector_verdict": detector_verdict,
-        "detector_confidence": float(detector_confidence),
-        "detector_pred": int(detector_pred),
         "has_signal": bool(has_signal),
         "detected_pulse_width": float(detected_pw) if detected_pw is not None else None,
         "detected_pulse_width_ms": float(detected_pw_ms),
         "pulse_width_source": pulse_width_source,
-        "rms_duration_ms": float(rms_dur_ms),
-        "rms_contrast": float(rms_contrast),
         "correlation_peak_power": float(p_raw_val),
         "correlation_peak_bin": int(p_bin_raw + 1),
         "raw_peak_power": float(p_raw_val),
@@ -540,12 +470,8 @@ def run_pipeline(
         "bin_shift": int(bin_shift),
         "peak_ratio": float(peak_ratio),
         "boost_db": float(boost_db),
-        "crop_start": int(start),
-        "crop_end": int(end),
-        "crop_length": int(act_len),
         "raw_length": int(len(raw_signal)),
         "eval_length": int(len(eval_signal)),
-        "reconstructed_full": reconstructed_full,
         "snr_in_db": float(snr_in_db),
         "snr_out_db": float(snr_out_db),
         "snr_gain_db": float(snr_improvement),
@@ -582,12 +508,12 @@ def run_pipeline(
             ax1.plot(t, denoised_signal, color="#1565c0", linewidth=1.2, label=f"Denoised ({model_type})")
             if is_trial:
                 if has_signal:
-                    sig_label = f"Signal: {detected_pw_ms:.0f}ms ({pulse_width_source}) | Detector: {detector_verdict}"
+                    sig_label = f"Signal: {detected_pw_ms:.0f}ms ({pulse_width_source})"
                 else:
-                    sig_label = f"Noise Only (Peak {p_raw_val:.2e}) | Detector: {detector_verdict}"
+                    sig_label = f"Below Threshold (Peak {p_raw_val:.2e})"
                 ax1.set_title(f"Acoustic Time Series [{base_name}] | {sig_label}", fontsize=10, fontweight="bold")
             else:
-                ax1.set_title(f"Acoustic Time Series [{base_name}] | Detector: {detector_verdict}", fontsize=10, fontweight="bold")
+                ax1.set_title(f"Acoustic Time Series [{base_name}]", fontsize=10, fontweight="bold")
             ax1.set_xlabel("Time (ms)")
             ax1.set_ylabel("Amplitude")
             ax1.grid(True, linestyle=":", alpha=0.6)
@@ -650,9 +576,6 @@ def run_pipeline(
         "output_dat": out_dat_path,
         "output_plot": plot_path,
         "output_meta": out_meta_path,
-        "detector_verdict": detector_verdict,
-        "detector_confidence": detector_confidence,
-        "detector_pred": detector_pred,
         "snr_improvement": snr_improvement,
         "is_trial": is_trial,
         "active_bounds": active_bounds,
@@ -660,8 +583,6 @@ def run_pipeline(
         "detected_pulse_width": detected_pw,
         "detected_pulse_width_ms": detected_pw_ms,
         "pulse_width_source": pulse_width_source,
-        "rms_duration_ms": rms_dur_ms,
-        "rms_contrast": rms_contrast,
         "correlation_peak_power": p_raw_val,
         "correlation_peak_bin": p_bin_raw + 1,
         "raw_peak_power": p_raw_val,
@@ -678,23 +599,19 @@ def run_pipeline(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Acoustic Pipeline Detection and Denoising Inference")
+    parser = argparse.ArgumentParser(description="Acoustic Pipeline Denoising Inference")
     parser.add_argument("--source", type=str, default=None, help="Source: 'synthetic', 'trial', direct file path, or None for config default")
     parser.add_argument("--pri", type=str, default=None, help="Trial PRI folder (e.g. 'PRI_01')")
     parser.add_argument("--channel", type=str, default=None, help="Trial channel file (e.g. 'channel001.dat')")
     parser.add_argument("--model", type=str, choices=["pretrained", "finetuned"], default=None, help="U-Net checkpoint stage")
     parser.add_argument("--checkpoint", type=str, default=None, help="Explicit denoiser checkpoint path")
-    parser.add_argument("--detector-checkpoint", type=str, default=None, help="Explicit Stage 1 detector checkpoint path")
     parser.add_argument("--pulse-width", type=float, default=None, help="Override pulse width in ms (28, 56, 113) or seconds")
-    parser.add_argument("--excel", "--nvram", dest="excel", type=str, default=None, help="Path to 2-column Excel/CSV sheet mapping PRI names to pulse widths")
+    parser.add_argument("--excel", dest="excel", type=str, default=None, help="Path to 2-column Excel/CSV sheet mapping PRI names to pulse widths")
     parser.add_argument("--device", type=str, default=None, help="Device (cpu/cuda)")
     parser.add_argument("--show-plot", action="store_true", help="Open generated diagnostic plot in viewer")
-    parser.add_argument("--full-sequence", dest="full_sequence", action="store_true", default=True, help="Denoise full recording sequence without cropping (default: True)")
-    parser.add_argument("--crop", dest="full_sequence", action="store_false", help="Crop to active window before denoising")
     args = parser.parse_args()
 
     cfg = Config()
-    cfg.INFERENCE_FULL_SEQUENCE = args.full_sequence
 
     run_pipeline(
         source=args.source,
@@ -702,7 +619,6 @@ def main():
         channel=args.channel,
         model_type=args.model,
         checkpoint=args.checkpoint,
-        detector_checkpoint=args.detector_checkpoint,
         pulse_width=args.pulse_width,
         excel_path=args.excel,
         device=args.device,

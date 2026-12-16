@@ -120,227 +120,6 @@ def save_dat_file(path: str, signal: Union[np.ndarray, torch.Tensor], decimal_pl
         f.write(content)
 
 
-def compute_rms_envelope(signal: np.ndarray, window: int) -> np.ndarray:
-    """
-    Compute moving RMS envelope in O(N) time using cumulative sums with edge padding.
-    Output has identical length to input signal.
-    """
-    signal = np.asarray(signal, dtype=np.float64)
-    n = len(signal)
-    if n == 0:
-        return np.array([], dtype=np.float32)
-    if window <= 1:
-        return np.abs(signal).astype(np.float32)
-
-    window = min(window, n)
-    sq = signal ** 2
-
-    # Symmetrical edge padding
-    pad_left = window // 2
-    pad_right = window - 1 - pad_left
-    sq_padded = np.pad(sq, (pad_left, pad_right), mode="edge")
-
-    # Cumulative sum for O(N) moving window calculation
-    cumsum = np.cumsum(np.concatenate(([0.0], sq_padded)))
-    window_sum = cumsum[window: window + n] - cumsum[:n]
-    mean_sq = np.maximum(window_sum / float(window), 0.0)
-    rms = np.sqrt(mean_sq)
-    return rms.astype(np.float32)
-
-
-def estimate_noise_floor(rms: np.ndarray, percentile: float = 20.0) -> float:
-    """
-    Estimate background noise floor as a low percentile of the RMS envelope.
-    """
-    if len(rms) == 0:
-        return 0.0
-    return float(np.percentile(rms, percentile))
-
-
-def detect_active_region(
-    rms: np.ndarray,
-    noise_floor: float,
-    threshold_factor: float,
-    pad_samples: int,
-    signal_length: int,
-    max_len: Optional[int] = None,
-) -> Tuple[int, int]:
-    """
-    Identify (start, end) index bounds of active pulse region.
-    Uses peak energy detection and contiguous expansion above threshold to avoid
-    turn-on transients or spurious noise spikes triggering false bounds.
-    Pads detected region and clamps within [0, signal_length].
-    If max_len is specified and padded bounds exceed max_len, centers a max_len
-    window covering the pulse.
-    Falls back to (0, signal_length) with a warning if no samples exceed threshold.
-    """
-    threshold = noise_floor * threshold_factor
-    if len(rms) == 0:
-        return 0, signal_length
-
-    peak_idx = int(np.argmax(rms))
-    if rms[peak_idx] <= threshold:
-        logger.warning(
-            "No samples exceeded threshold (factor=%.2f, floor=%.4e). "
-            "Falling back to entire signal length.",
-            threshold_factor, noise_floor
-        )
-        return 0, signal_length
-
-    # Contiguous expansion from highest energy peak
-    left = peak_idx
-    while left > 0 and rms[left - 1] > threshold:
-        left -= 1
-    right = peak_idx + 1
-    while right < signal_length and rms[right] > threshold:
-        right += 1
-
-    start = max(0, left - pad_samples)
-    end = min(signal_length, right + pad_samples)
-
-    if max_len is not None and (end - start) > max_len:
-        span = right - left
-        if span <= max_len:
-            slack = max_len - span
-            lead = min(pad_samples, slack // 3)
-            start = max(0, left - lead)
-            end = min(signal_length, start + max_len)
-            if (end - start) < max_len and start > 0:
-                start = max(0, end - max_len)
-        else:
-            start = max(0, peak_idx - max_len // 3)
-            end = min(signal_length, start + max_len)
-            if (end - start) < max_len and start > 0:
-                start = max(0, end - max_len)
-
-    return start, end
-
-
-def extract_active_region(
-    signal: np.ndarray,
-    cfg: Config,
-    target_length: Optional[int] = None,
-) -> Dict[str, Any]:
-    """
-    Extract active region and noise segment from a raw recording.
-    Automatically selects trial vs synthetic parameters based on signal length
-    or configuration if not explicitly provided.
-    Preserves exact sample alignment when input signal length <= target_length.
-    Returns:
-        dict with keys:
-            'active': np.ndarray padded/truncated to target_length
-            'noise': np.ndarray concatenated segments outside active window
-            'start': int start index
-            'end': int end index
-            'noise_floor': float
-            'threshold': float
-    """
-    signal = np.asarray(signal, dtype=np.float32)
-    sig_len = len(signal)
-
-    # Determine parameter set (trial data is ~19.3k samples or sampled at 17.8 kHz)
-    is_trial = (sig_len < 22000) or (sig_len in range(15000, 35000) and sig_len != cfg.SIGNAL_LENGTH)
-    rms_window = cfg.TRIAL_RMS_WINDOW if is_trial else cfg.EXTRACTION_RMS_WINDOW
-    pad_samples = cfg.TRIAL_PAD_SAMPLES if is_trial else cfg.EXTRACTION_PAD_SAMPLES
-    out_length = target_length or (cfg.TRIAL_SIGNAL_LENGTH if is_trial else cfg.SIGNAL_LENGTH)
-    threshold_factor = cfg.EXTRACTION_THRESHOLD_FACTOR
-    noise_percentile = cfg.EXTRACTION_NOISE_PERCENTILE
-
-    rms = compute_rms_envelope(signal, rms_window)
-    noise_floor = estimate_noise_floor(rms, noise_percentile)
-    threshold = noise_floor * threshold_factor
-
-    # If the input signal is already within target_length, maintain exact sample alignment (0 shift)
-    if sig_len <= out_length:
-        start = 0
-        end = sig_len
-        if sig_len < out_length:
-            active = np.pad(signal, (0, out_length - sig_len), mode="constant", constant_values=0.0)
-        else:
-            active = signal.copy()
-        w_ref = cfg.TRIAL_NOISE_REF_WINDOW if is_trial else cfg.NOISE_REF_WINDOW
-        noise_seg = extract_noise_reference(signal, min(w_ref, sig_len))
-        return {
-            "active": active.astype(np.float32),
-            "noise": noise_seg.astype(np.float32),
-            "start": start,
-            "end": end,
-            "noise_floor": float(noise_floor),
-            "threshold": float(threshold),
-        }
-
-    start, end = detect_active_region(
-        rms,
-        noise_floor,
-        threshold_factor,
-        pad_samples,
-        sig_len,
-        max_len=out_length,
-    )
-
-    # Coherent LFM Replica localization for low / negative SNR conditions:
-    # Under negative SNR, RMS can trigger on ambient ocean noise bursts rather than the chirp.
-    # We verify / localize the true pulse onset using the guide's MATLAB replica correlation algorithm.
-    if is_trial and sig_len > out_length:
-        p_onset, p_pow, p_papr = detect_pulse_via_lfm_correlation(signal, fs=cfg.TRIAL_SAMPLE_RATE)
-        # If the replica correlation identifies a distinct peak (PAPR >= 2.5) and RMS either missed it
-        # or fell back to the whole signal:
-        if p_papr >= 2.5 and (not (start <= p_onset <= end) or (start == 0 and end == sig_len)):
-            logger.info(
-                "Negative/Low SNR detected (PAPR=%.2f): Overriding RMS bounds [%d, %d] "
-                "with LFM replica correlation onset at sample %d.",
-                p_papr, start, end, p_onset
-            )
-            start = max(0, p_onset - pad_samples)
-            end = min(sig_len, start + out_length)
-            if (end - start) < out_length and start > 0:
-                start = max(0, end - out_length)
-    elif (start == 0 and end == sig_len) and sig_len > out_length:
-        fs_sig = cfg.SAMPLE_RATE
-        p_onset = find_pulse_via_matched_filter(signal, fs=fs_sig, duration=0.025, f_start=21000.0, f_end=23500.0)
-        logger.info("Low-SNR detected: matched-filter replica localized pulse onset at sample %d", p_onset)
-        start = max(0, p_onset - pad_samples)
-        end = min(sig_len, start + out_length)
-        if (end - start) < out_length and start > 0:
-            start = max(0, end - out_length)
-
-    active_raw = signal[start:end].copy()
-    act_len = len(active_raw)
-
-    if act_len < out_length:
-        # Smooth cosine taper on the tail to avoid sharp step-edge Gibbs ringing
-        taper_len = min(50, act_len // 4)
-        if taper_len > 0:
-            taper = 0.5 * (1.0 + np.cos(np.linspace(0, np.pi, taper_len, dtype=np.float32)))
-            active_raw[-taper_len:] *= taper
-        active = np.pad(active_raw, (0, out_length - act_len), mode="constant", constant_values=0.0)
-    elif act_len > out_length:
-        active = active_raw[:out_length]
-    else:
-        active = active_raw
-
-    # Concatenate inactive segments outside [start, end]
-    noise_parts = []
-    if start > 0:
-        noise_parts.append(signal[:start])
-    if end < sig_len:
-        noise_parts.append(signal[end:])
-
-    if noise_parts:
-        noise_seg = np.concatenate(noise_parts)
-    else:
-        noise_seg = signal.copy()
-
-    return {
-        "active": active.astype(np.float32),
-        "noise": noise_seg.astype(np.float32),
-        "start": start,
-        "end": end,
-        "noise_floor": float(noise_floor),
-        "threshold": float(threshold),
-    }
-
-
 def extract_noise_reference(signal: np.ndarray, window_len: int) -> np.ndarray:
     """
     Extract lowest-energy sliding window of length window_len in O(N) time.
@@ -423,83 +202,6 @@ def precompute_lfm_replica_fft(
         fs=fs,
     )
     return np.conj(np.fft.fft(rep[:, 0], n=effective_points))
-
-
-def estimate_pulse_width_rms(
-    signal: np.ndarray,
-    fs: float = 1.0 / 56e-6,
-    window_ms: float = 5.0,
-    center_sample: Optional[int] = None,
-) -> Tuple[Optional[float], float, float, int, int]:
-    """
-    Estimate acoustic pulse width by evaluating the RMS active energy window length.
-    Index-error safe on empty, short, or flat/noise-only signals.
-
-    1. Zero-phase bandpass filter to LFM transmission band (2.5 - 6.5 kHz).
-    2. Compute sliding RMS energy envelope over 5 ms window (~89 samples).
-    3. Determine background noise floor and peak envelope value.
-    4. If center_sample is given, anchor local peak search within [center_sample - 500, center_sample + 140ms]
-       to avoid isolated pre-arrival noise spikes hijacking the duration estimate.
-    5. Measure the contiguous pulse duration where RMS envelope exceeds adaptive threshold.
-
-    Returns:
-        estimated_pw: Best matching pulse width in seconds (28e-3, 56e-3, 113e-3),
-                      or None if pure noise / insufficient contrast / invalid length.
-        duration_ms: Measured active pulse envelope duration in milliseconds.
-        contrast: Peak-to-Noise-Floor ratio of the envelope.
-        start_sample: Estimated onset sample index (clamped in [0, N-1]).
-        end_sample: Estimated offset sample index (clamped in [0, N-1]).
-    """
-    sig = np.asarray(signal, dtype=np.float32).ravel()
-    n_sig = len(sig)
-    if n_sig < 16 or fs <= 0:
-        return None, 0.0, 1.0, 0, max(0, n_sig - 1)
-
-    bpf = apply_bandpass_filter(sig, fs=fs, lowcut=2500.0, highcut=6500.0)
-    w_len = max(8, min(n_sig, int(round(window_ms * 1e-3 * fs))))
-    rms = compute_rms_envelope(bpf, window=w_len)
-    if len(rms) == 0:
-        return None, 0.0, 1.0, 0, max(0, n_sig - 1)
-
-    floor = float(np.percentile(rms, 25.0))
-    if center_sample is not None and 0 <= center_sample < len(rms):
-        win_start = max(0, int(center_sample) - int(round(0.030 * fs)))
-        win_end = min(len(rms), int(center_sample) + int(round(0.140 * fs)))
-        if win_end > win_start:
-            local_rel = int(np.argmax(rms[win_start:win_end]))
-            pk_idx = win_start + local_rel
-            peak = float(rms[pk_idx])
-        else:
-            pk_idx = int(np.argmax(rms))
-            peak = float(rms[pk_idx])
-    else:
-        pk_idx = int(np.argmax(rms))
-        peak = float(rms[pk_idx])
-
-    contrast = peak / (floor + 1e-12)
-    if contrast < 1.8 or peak <= 1e-9:
-        return None, 0.0, contrast, 0, 0
-
-    thresh = floor + 0.15 * (peak - floor)
-
-    l = pk_idx
-    while l > 0 and rms[l - 1] > thresh:
-        l -= 1
-    r = pk_idx
-    while r < len(rms) - 1 and rms[r + 1] > thresh:
-        r += 1
-
-    span_samples = r - l + 1
-    duration_ms = span_samples / fs * 1000.0
-
-    if duration_ms >= 105.0:
-        pw_est = 113e-3
-    elif duration_ms <= 38.0:
-        pw_est = 28e-3
-    else:
-        pw_est = 56e-3
-
-    return pw_est, duration_ms, contrast, int(l), int(r)
 
 
 def lfm113ms_correlation(
@@ -598,105 +300,6 @@ def lfm113ms_correlation(
     return out_arr, bin_arr, peak_bin, peak_sample
 
 
-def classify_signal_vs_noise_from_correlation(
-    corr_power: np.ndarray,
-    threshold: float = 1e13,
-    min_dominance_ratio: float = 5.0,
-    min_papr: float = 7.5,
-    high_band_ratio: float = 0.30,
-    max_high_band_fraction: float = 0.38,
-    signal_var: Optional[float] = None,
-    min_coh_gain: float = 48000.0,
-    local_coh_score: Optional[float] = None,
-) -> Dict[str, Any]:
-    """
-    Classify Signal Present vs Pure Noise directly from matched-filter correlation spikes.
-    Pure noise exhibits many comparable local spikes filling the upper amplitude band
-    and low local matched-filter coherence, whereas a coherent LFM chirp produces a dominant
-    spike far above the remaining local correlation peaks.
-    """
-    from scipy.signal import find_peaks
-
-    out64 = np.asarray(corr_power, dtype=np.float64).ravel()
-    if len(out64) == 0 or float(np.max(out64)) <= 1e-12:
-        return {
-            "has_signal": False,
-            "pred": 0,
-            "confidence": 0.0,
-            "verdict": "Noise Only (Empty Correlation)",
-            "peak_power": 0.0,
-            "papr": 1.0,
-            "dominance_ratio": 1.0,
-            "high_band_count": 0,
-            "total_peaks": 0,
-            "high_band_fraction": 1.0,
-        }
-
-    pk_idx = int(np.argmax(out64))
-    pk = float(out64[pk_idx])
-    med_floor = float(np.median(out64)) + 1e-12
-    papr = float(pk / med_floor)
-
-    n = len(out64)
-    dist = min(4, max(1, n // 10)) if n <= 500 else max(4, min(40, n // 100))
-    if n >= 3:
-        pks_idx, _ = find_peaks(out64, distance=dist)
-        if pk_idx not in pks_idx:
-            pks_idx = np.unique(np.append(pks_idx, pk_idx))
-    else:
-        pks_idx = np.array([pk_idx], dtype=np.int32)
-
-    pks_val = out64[pks_idx]
-    total_peaks = int(len(pks_val))
-    med_spike = float(np.median(pks_val)) + 1e-12
-    dominance_ratio = float(pk / med_spike)
-
-    high_band_count = int(np.sum(pks_val >= high_band_ratio * pk))
-    high_band_fraction = float(high_band_count / max(1, total_peaks))
-
-    above_thresh = (pk > threshold) if threshold > 0 else True
-    coh_ok = True
-    if local_coh_score is not None and min_coh_gain > 0:
-        coh_ok = float(local_coh_score) >= float(min_coh_gain)
-    elif signal_var is not None and signal_var > 1e-12 and min_coh_gain > 0:
-        # Fallback if caller passed only whole-signal variance without local_coh_score
-        coh_ok = (pk / float(signal_var)) >= 9.5e10
-
-    is_dominant = (
-        (dominance_ratio >= min_dominance_ratio)
-        and (papr >= min_papr)
-        and (high_band_fraction <= max_high_band_fraction)
-        and coh_ok
-    )
-    has_signal = bool(above_thresh and is_dominant)
-
-    if has_signal:
-        conf = float(min(0.999, 0.55 + 0.449 * (1.0 - np.exp(-max(0.0, dominance_ratio - min_dominance_ratio) / 8.0))))
-        verdict = f"Signal Present (Dom: {dominance_ratio:.1f}x, Spikes: {high_band_count}/{total_peaks})"
-    else:
-        frac_scale = min(1.0, dominance_ratio / max(min_dominance_ratio, 1e-6))
-        conf = float(min(0.45, 0.45 * frac_scale * (1.0 if (above_thresh and coh_ok) else 0.35)))
-        if not above_thresh:
-            verdict = f"Noise Only (Peak {pk:.2e} <= Thr, Spikes: {high_band_count}/{total_peaks})"
-        elif not coh_ok:
-            verdict = f"Noise Only (Low Coherence, Spikes: {high_band_count}/{total_peaks}, Dom: {dominance_ratio:.1f}x)"
-        else:
-            verdict = f"Noise Only (Dense Spikes: {high_band_count}/{total_peaks}, Dom: {dominance_ratio:.1f}x)"
-
-    return {
-        "has_signal": has_signal,
-        "pred": 1 if has_signal else 0,
-        "confidence": conf,
-        "verdict": verdict,
-        "peak_power": pk,
-        "papr": papr,
-        "dominance_ratio": dominance_ratio,
-        "high_band_count": high_band_count,
-        "total_peaks": total_peaks,
-        "high_band_fraction": high_band_fraction,
-    }
-
-
 def detect_lfm_pulse_and_width(
     signal: np.ndarray,
     candidate_pws: Sequence[float] = (28e-3, 56e-3, 113e-3),
@@ -707,20 +310,13 @@ def detect_lfm_pulse_and_width(
     fs: float = 1.0 / 56e-6,
     precomputed_ffts: Optional[Dict[float, np.ndarray]] = None,
     fixed_pulse_width: Optional[float] = None,
-    min_dominance_ratio: float = 5.0,
-    min_papr: float = 7.5,
-    high_band_ratio: float = 0.30,
-    max_high_band_fraction: float = 0.38,
-    min_coh_gain: float = 48000.0,
 ) -> Dict[str, Any]:
     """
     Evaluate LFM replica cross-correlations across candidate pulse widths
     (28 ms, 56 ms, 113 ms) — or using a fixed Excel/PRI pulse width if supplied —
-    and classify Signal Present vs Pure Noise using correlation-plot spike dominance
-    (single dominant spike above >= 10^13 threshold vs dense multi-peak noise).
+    and select the best matching pulse width and coherent arrival location.
     """
     signal = np.asarray(signal, dtype=np.float32).ravel()
-    sig_var = float(np.var(signal)) if len(signal) > 0 else 0.0
     if len(signal) == 0:
         empty_arr = np.array([0.0], dtype=np.float32)
         return {
@@ -734,11 +330,6 @@ def detect_lfm_pulse_and_width(
             "papr": 1.0,
             "correlation_output": empty_arr,
             "lags": np.array([0], dtype=np.int32),
-            "rms_pw": None,
-            "rms_duration_ms": 0.0,
-            "rms_contrast": 1.0,
-            "rms_bounds": (0, 0),
-            "spike_cls": classify_signal_vs_noise_from_correlation(empty_arr, threshold=threshold),
             "pw_results": {},
         }
 
@@ -762,45 +353,22 @@ def detect_lfm_pulse_and_width(
         n_pts = max(1, int(np.floor(fs * pw)))
         norm_score = pk_pow / float(n_pts)
 
-        # Compute local-window normalized matched-filter coherence (immune to short impulses & gain scaling)
-        eff_pts = 4096 if (pw > 70e-3 or points > 2048) else 2048
-        unscaled_pk = pk_pow / ((2048.0 / float(eff_pts)) ** 2)
-        blk_a = max(0, min(max(0, len(signal) - eff_pts), int(p_smp) - eff_pts // 2))
-        blk = signal[blk_a : blk_a + eff_pts].astype(np.float64)
-        blk_energy = float(np.sum(blk ** 2)) + 1e-12
-        local_coh = unscaled_pk / (blk_energy * float(n_pts))
-
-        spike_cls = classify_signal_vs_noise_from_correlation(
-            out,
-            threshold=threshold,
-            min_dominance_ratio=min_dominance_ratio,
-            min_papr=min_papr,
-            high_band_ratio=high_band_ratio,
-            max_high_band_fraction=max_high_band_fraction,
-            signal_var=sig_var,
-            min_coh_gain=min_coh_gain,
-            local_coh_score=local_coh,
-        )
-
         pw_results[pw] = {
             "peak_power": pk_pow,
             "peak_bin": p_bin,
             "peak_sample": p_smp,
             "papr": papr,
             "norm_score": norm_score,
-            "spike_cls": spike_cls,
             "out": out,
             "lags": lags,
         }
 
-    # Evaluate signal presence via correlation-spike classifier (>= threshold + single dominant spike)
     max_pk_overall = max((pw_results[pw]["peak_power"] for pw in eval_pws), default=0.0)
-    has_signal = any(pw_results[pw]["spike_cls"]["has_signal"] for pw in eval_pws)
+    has_signal = (max_pk_overall > threshold) if threshold > 0 else (max_pk_overall > 0.0)
 
     if not has_signal:
         ref_pw = fixed_pulse_width if fixed_pulse_width is not None else (56e-3 if 56e-3 in eval_pws else eval_pws[0])
         ref = pw_results[ref_pw]
-        rms_pw, rms_dur_ms, rms_contrast, l_rms, r_rms = estimate_pulse_width_rms(signal, fs=fs)
         return {
             "has_signal": False,
             "pulse_width": None,
@@ -812,15 +380,9 @@ def detect_lfm_pulse_and_width(
             "papr": ref["papr"],
             "correlation_output": ref["out"],
             "lags": ref["lags"],
-            "rms_pw": rms_pw,
-            "rms_duration_ms": rms_dur_ms,
-            "rms_contrast": rms_contrast,
-            "rms_bounds": (l_rms, r_rms),
-            "spike_cls": ref["spike_cls"],
             "pw_results": pw_results,
         }
 
-    # Signal presence confirmed.
     if fixed_pulse_width is not None:
         best_pw = fixed_pulse_width
     else:
@@ -836,104 +398,25 @@ def detect_lfm_pulse_and_width(
             best_pw = 113e-3
         elif 28e-3 in eval_pws and ((pk28 > 1.5 * pk56 and papr28 > 1.3 * papr56) or (pk28 > 2.2 * pk56)):
             best_pw = 28e-3
-        elif 56e-3 in eval_pws and pw_results[56e-3]["spike_cls"]["has_signal"]:
+        elif 56e-3 in eval_pws:
             best_pw = 56e-3
         else:
-            best_pw = max(eval_pws, key=lambda p: pw_results[p]["spike_cls"]["dominance_ratio"])
+            best_pw = max(eval_pws, key=lambda p: pw_results[p]["peak_power"])
 
     chosen = pw_results[best_pw]
-    best_bin = chosen["peak_bin"]
-    best_sample = chosen["peak_sample"]
-    best_peak_pow = chosen["peak_power"]
-    best_papr = chosen["papr"]
-    best_out = chosen["out"]
-    best_lags = chosen["lags"]
-
-    # Anchor RMS active-window measurement at coherent peak arrival
-    rms_pw, rms_dur_ms, rms_contrast, l_rms, r_rms = estimate_pulse_width_rms(
-        signal, fs=fs, center_sample=best_sample
-    )
-
     return {
         "has_signal": True,
         "pulse_width": best_pw,
         "pulse_width_ms": best_pw * 1000.0,
         "best_candidate_pw": best_pw,
-        "peak_power": best_peak_pow,
-        "peak_bin": best_bin,
-        "peak_sample": best_sample,
-        "papr": best_papr,
-        "correlation_output": best_out,
-        "lags": best_lags,
-        "rms_pw": rms_pw,
-        "rms_duration_ms": rms_dur_ms,
-        "rms_contrast": rms_contrast,
-        "rms_bounds": (l_rms, r_rms),
-        "spike_cls": chosen["spike_cls"],
+        "peak_power": chosen["peak_power"],
+        "peak_bin": chosen["peak_bin"],
+        "peak_sample": chosen["peak_sample"],
+        "papr": chosen["papr"],
+        "correlation_output": chosen["out"],
+        "lags": chosen["lags"],
         "pw_results": pw_results,
     }
-
-
-def detect_pulse_via_lfm_correlation(
-    signal: np.ndarray,
-    fs: float = 1.0 / 56e-6,
-    pulse_width: Optional[float] = None,
-    candidate_pws: Sequence[float] = (28e-3, 56e-3, 113e-3),
-    threshold: float = 1e13,
-    tgt_rel_vel: Union[float, int] = 10,
-) -> Tuple[int, float, float]:
-    """
-    Locate pulse onset sample index and evaluate Peak-to-Average Power Ratio (PAPR)
-    using the MATLAB Lfm113ms matched-filter algorithm. Supports auto pulse-width adaptation.
-
-    Returns:
-        peak_sample: Estimated onset sample index.
-        peak_power: Peak correlation power.
-        papr: Peak-to-Average Power Ratio (coherent contrast against noise floor).
-    """
-    if pulse_width is not None:
-        out, bins, peak_bin, peak_sample = lfm113ms_correlation(
-            signal=signal,
-            pulse_width=pulse_width,
-            tgt_rel_vel=tgt_rel_vel,
-            fs=fs,
-        )
-        peak_pow = float(out[peak_bin]) if len(out) > 0 else 0.0
-        mean_pow = float(np.mean(out)) if len(out) > 0 else 1e-12
-        papr = peak_pow / (mean_pow + 1e-12)
-        return peak_sample, peak_pow, papr
-    else:
-        det = detect_lfm_pulse_and_width(
-            signal=signal,
-            candidate_pws=candidate_pws,
-            threshold=threshold,
-            tgt_rel_vel=tgt_rel_vel,
-            fs=fs,
-        )
-        return det["peak_sample"], det["peak_power"], det["papr"]
-
-
-def find_pulse_via_matched_filter(
-    signal: np.ndarray,
-    fs: float,
-    duration: float = 0.113,
-    f_start: float = 3200.0,
-    f_end: float = 5700.0,
-) -> int:
-    """
-    Locate pulse onset via matched filtering against known LFM replica.
-    Provides ~+24.5 dB processing gain, allowing pulse detection down to -15 dB SNR.
-    """
-    p_len = int(duration * fs)
-    if len(signal) < p_len:
-        return 0
-    t = np.arange(p_len, dtype=np.float32) / fs
-    k = (f_end - f_start) / duration
-    replica = (np.sin(2 * np.pi * (f_start * t + 0.5 * k * t**2)) * np.hanning(p_len)).astype(np.float32)
-    rep_norm = replica / (np.sqrt(np.sum(replica ** 2)) + 1e-12)
-    corr = np.correlate(signal, rep_norm, mode="full")
-    peak_idx = int(np.argmax(corr)) - (len(replica) - 1)
-    return max(0, min(peak_idx, len(signal) - p_len))
 
 
 def compute_matched_filter_peak(
@@ -1192,24 +675,19 @@ def load_pulse_width_excel(excel_path: Optional[str]) -> Dict[str, float]:
     return mapping
 
 
-def load_nvram_pulse_widths(nvram_path: Optional[str]) -> Dict[str, float]:
-    """Backward-compatible alias for load_pulse_width_excel."""
-    return load_pulse_width_excel(nvram_path)
-
-
-def lookup_nvram_pulse_width(nvram_map: Optional[Dict[str, float]], pri_name: str) -> Optional[float]:
-    """Look up Excel/NVRAM pulse width for a PRI folder or path."""
-    if not nvram_map or not pri_name:
+def lookup_pulse_width_excel(pw_map: Optional[Dict[str, float]], pri_name: str) -> Optional[float]:
+    """Look up pulse width in seconds from an Excel mapping for a PRI folder or path."""
+    if not pw_map or not pri_name:
         return None
     raw_lower = pri_name.strip().lower()
-    if raw_lower in nvram_map:
-        return nvram_map[raw_lower]
+    if raw_lower in pw_map:
+        return pw_map[raw_lower]
     leaf = os.path.basename(pri_name.strip().rstrip("/\\")).lower()
-    if leaf in nvram_map:
-        return nvram_map[leaf]
+    if leaf in pw_map:
+        return pw_map[leaf]
     norm_key = _normalize_pri_key(pri_name)
-    if norm_key in nvram_map:
-        return nvram_map[norm_key]
+    if norm_key in pw_map:
+        return pw_map[norm_key]
     return None
 
 
@@ -1229,7 +707,7 @@ def auto_discover_pulse_width_excel(search_root: str) -> Optional[str]:
         "pri_correlation_all_channels",
         "pri_correlation_folder_summary",
     )
-    preferred_tokens = ("nvram", "pulse", "pw", "width", "pri_list", "metadata")
+    preferred_tokens = ("pulse", "pw", "width", "pri_list", "metadata")
     exts = (".xlsx", ".xlsm", ".xls", ".csv")
 
     preferred_cands: List[str] = []
@@ -1408,11 +886,6 @@ def calibrate_and_evaluate_trial_output(
     raw_peak_time_ms = float(raw_peak_sample / fs_sig * 1000.0)
     mat_raw = det_raw.get("correlation_output")
 
-    rms_pw_est = det_raw.get("rms_pw")
-    rms_dur_ms = float(det_raw.get("rms_duration_ms", 0.0))
-    rms_contrast = float(det_raw.get("rms_contrast", 1.0))
-    l_rms, r_rms = det_raw.get("rms_bounds", (0, 0))
-
     floor_val = float(getattr(cfg, "INFERENCE_GATING_FLOOR", 0.05))
     smooth_mask = None
     p_start = 0
@@ -1465,12 +938,6 @@ def calibrate_and_evaluate_trial_output(
                 if float(out_v[b_v]) >= 0.50 * raw_peak_pow and abs(int(s_v) - raw_peak_sample) <= int(round(0.100 * fs_sig)):
                     p_start = min(p_start, max(0, int(s_v) - p_margin))
                     p_end = max(p_end, min(len(denoised_signal), int(s_v) + p_len + p_margin))
-
-        # Only incorporate RMS envelope bounds when not locked by the Excel sheet and tightly localized
-        if (not fixed_pw_locked) and (rms_pw_est is not None) and (rms_contrast >= 2.5) and (r_rms > l_rms):
-            if (r_rms - l_rms) <= int(round(0.180 * fs_sig)) and abs(l_rms - raw_peak_sample) <= int(round(0.080 * fs_sig)):
-                p_start = min(p_start, max(0, l_rms - p_margin))
-                p_end = max(p_end, min(len(denoised_signal), r_rms + p_margin))
 
         gate_mask = np.full(len(denoised_signal), floor_val, dtype=np.float32)
         gate_mask[p_start:p_end] = 1.0

@@ -1,14 +1,13 @@
 """
 PyTorch Dataset implementations for:
-1. DetectorDataset: Supervised pulse detection (Signal=1, Noise=0).
-2. UNetPretrainDataset: Supervised pretraining on matched synthetic clean/noisy pairs.
-3. NoiseAdaptationUNetDataset: Unsupervised noise adaptation on trial data.
+1. UNetPretrainDataset: Supervised pretraining on matched synthetic clean/noisy pairs.
+2. NoiseAdaptationUNetDataset: Unsupervised noise adaptation on trial data.
 """
 
 import os
 import glob
 import logging
-from typing import Tuple, List, Optional
+from typing import Tuple, List
 import numpy as np
 import torch
 from torch.utils.data import Dataset
@@ -18,9 +17,7 @@ try:
     from .utils import (
         load_dat_file,
         normalize_signal,
-        compute_rms_envelope,
-        estimate_noise_floor,
-        detect_active_region,
+        detect_lfm_pulse_and_width,
         extract_noise_reference,
         to_tensor,
     )
@@ -29,98 +26,12 @@ except (ImportError, ValueError):
     from utils import (
         load_dat_file,
         normalize_signal,
-        compute_rms_envelope,
-        estimate_noise_floor,
-        detect_active_region,
+        detect_lfm_pulse_and_width,
         extract_noise_reference,
         to_tensor,
     )
 
 logger = logging.getLogger(__name__)
-
-
-class DetectorDataset(Dataset):
-    """
-    Dataset for Stage 1 CNN Detector.
-    Loads signals from DETECTOR_DATA_DIR/signal (label 1) and DETECTOR_DATA_DIR/noise (label 0).
-    Applies independent z-score normalization and optional training jitter.
-    """
-
-    def __init__(
-        self,
-        cfg: Config,
-        split: str = "train",
-        augment: bool = True,
-        target_length: Optional[int] = None,
-    ) -> None:
-        super().__init__()
-        self.cfg = cfg
-        self.split = split
-        self.augment = augment and (split == "train") and cfg.AUG_ENABLED
-        self.target_length = target_length or cfg.SIGNAL_LENGTH
-
-        sig_dir = os.path.join(cfg.DETECTOR_DATA_DIR, "signal")
-        if not os.path.isdir(sig_dir):
-            for alt in [
-                os.path.join(cfg.SYNTHETIC_DATA_DIR, "detector", "signal"),
-                os.path.join(cfg.SYNTHETIC_DATA_DIR, "signal"),
-            ]:
-                if os.path.isdir(alt):
-                    sig_dir = alt
-                    break
-
-        noise_dir = os.path.join(cfg.DETECTOR_DATA_DIR, "noise")
-        if not os.path.isdir(noise_dir):
-            for alt in [
-                os.path.join(cfg.SYNTHETIC_DATA_DIR, "detector", "noise"),
-                os.path.join(cfg.SYNTHETIC_DATA_DIR, "noise"),
-            ]:
-                if os.path.isdir(alt):
-                    noise_dir = alt
-                    break
-
-        samples: List[Tuple[str, int]] = []
-        if os.path.isdir(sig_dir):
-            for f in sorted(glob.glob(os.path.join(sig_dir, "**", "*.dat"), recursive=True)):
-                samples.append((f, 1))
-        if os.path.isdir(noise_dir):
-            for f in sorted(glob.glob(os.path.join(noise_dir, "**", "*.dat"), recursive=True)):
-                samples.append((f, 0))
-
-        if not samples:
-            logger.warning("No detector data found in %s", cfg.DETECTOR_DATA_DIR)
-
-        # Deterministic shuffle & split
-        rng = np.random.RandomState(cfg.RANDOM_SEED)
-        indices = np.arange(len(samples))
-        rng.shuffle(indices)
-
-        val_size = int(len(samples) * cfg.DETECTOR_VAL_SPLIT)
-        if split == "train":
-            chosen_indices = indices[val_size:]
-        else:
-            chosen_indices = indices[:val_size]
-
-        self.samples = [samples[i] for i in chosen_indices]
-
-    def __len__(self) -> int:
-        return len(self.samples)
-
-    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        path, label = self.samples[idx]
-        data = load_dat_file(path, expected_length=self.target_length)
-        norm_data, _, _ = normalize_signal(data)
-
-        if self.augment and self.cfg.AUG_AMPLITUDE_JITTER > 0:
-            jitter = float(np.random.uniform(
-                1.0 - self.cfg.AUG_AMPLITUDE_JITTER,
-                1.0 + self.cfg.AUG_AMPLITUDE_JITTER,
-            ))
-            norm_data = norm_data * jitter
-
-        x = to_tensor(norm_data, dtype=torch.float32)
-        y = torch.tensor(label, dtype=torch.long)
-        return x, y
 
 
 class UNetPretrainDataset(Dataset):
@@ -293,22 +204,29 @@ class NoiseAdaptationUNetDataset(Dataset):
         raw_signal = load_dat_file(file_path)
         sig_len = len(raw_signal)
 
-        # 1. Compute RMS envelope and noise floor
-        rms = compute_rms_envelope(raw_signal, self.cfg.TRIAL_RMS_WINDOW)
-        noise_floor = estimate_noise_floor(rms, self.cfg.EXTRACTION_NOISE_PERCENTILE)
-
-        # 2. Detect active pulse region
-        start, end = detect_active_region(
-            rms,
-            noise_floor,
-            self.cfg.EXTRACTION_THRESHOLD_FACTOR,
-            self.cfg.TRIAL_PAD_SAMPLES,
-            sig_len,
+        # 1. Locate active pulse region directly via LFM correlation & pulse width
+        det = detect_lfm_pulse_and_width(
+            raw_signal,
+            candidate_pws=self.cfg.CANDIDATE_PULSE_WIDTHS,
+            threshold=self.cfg.CORRELATION_PEAK_THRESHOLD,
+            fs=self.cfg.TRIAL_SAMPLE_RATE,
         )
-
-        # 3. Extract active window padded/truncated to TRIAL_SIGNAL_LENGTH
-        act_slice = raw_signal[start:end]
+        pw = det["best_candidate_pw"] or 56e-3
+        p_len = int(round(pw * self.cfg.TRIAL_SAMPLE_RATE))
         target_len = self.cfg.TRIAL_SIGNAL_LENGTH
+
+        if det["has_signal"]:
+            peak_sample = int(det["peak_sample"])
+            start = max(0, peak_sample - self.cfg.TRIAL_PAD_SAMPLES)
+            end = min(sig_len, max(start + target_len, peak_sample + p_len + self.cfg.TRIAL_PAD_SAMPLES))
+            if (end - start) > target_len:
+                end = min(sig_len, start + target_len)
+        else:
+            start = 0
+            end = min(sig_len, target_len)
+
+        # 2. Extract active window padded/truncated to TRIAL_SIGNAL_LENGTH
+        act_slice = raw_signal[start:end]
         if len(act_slice) < target_len:
             active_window = np.pad(act_slice, (0, target_len - len(act_slice)), mode="constant")
         else:

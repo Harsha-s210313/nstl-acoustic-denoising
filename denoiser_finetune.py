@@ -6,12 +6,10 @@ Canonical implementation of Stage 2 Denoising:
 """
 
 import os
-import sys
 import time
 import argparse
 import logging
 from typing import Dict, Any, Optional
-import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader

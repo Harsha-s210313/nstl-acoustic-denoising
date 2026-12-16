@@ -26,25 +26,17 @@ def run() -> None:
     print("=" * 70)
     cfg = Config()
 
-    # Pretrained checkpoint provides robust supervised noise suppression
-    # Finetuned checkpoint applies unsupervised noise reference adaptation
-    model_choice = "finetuned"
-    if not os.path.isfile(cfg.UNET_PRETRAINED_CHECKPOINT) and os.path.isfile(cfg.UNET_FINETUNED_CHECKPOINT):
-        model_choice = "finetuned"
-
     res = run_pipeline(
         source=cfg.INFERENCE_DEFAULT_SOURCE,
         pri=cfg.INFERENCE_TRIAL_PRI,
         channel=cfg.INFERENCE_TRIAL_CHANNEL,
-        model_type=model_choice,
+        model_type="finetuned",
         cfg=cfg,
         show_plot=True,
     )
     print("\nInference Complete:")
     print(f"  Input:            {res['input_path']}")
-    print(f"  Spike Classifier: {res['detector_verdict']}")
     print(f"  Pulse Width:      {res['detected_pulse_width_ms']:.0f} ms ({res.get('pulse_width_source', 'Auto')})")
-    print(f"  Model Stage:      {model_choice}")
     print(f"  Denoised Output:  {res['output_dat']}")
     print(f"  Diagnostic Plot:  {res['output_plot']}")
     print(f"  SNR Improvement:  {res['snr_improvement']:+.2f} dB")
