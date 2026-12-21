@@ -31,6 +31,11 @@ def run() -> None:
         pri=cfg.INFERENCE_TRIAL_PRI,
         channel=cfg.INFERENCE_TRIAL_CHANNEL,
         model_type="finetuned",
+        nvram_path=cfg.NVRAM_FILE or cfg.PULSE_WIDTH_EXCEL_PATH,
+        nvram_pri_col=cfg.NVRAM_PRI_COLUMN,
+        nvram_pw_col=cfg.NVRAM_PW_COLUMN,
+        nvram_col_base=cfg.NVRAM_COLUMN_INDEX_BASE,
+        nvram_sheet=cfg.NVRAM_SHEET_NAME,
         cfg=cfg,
         show_plot=True,
     )

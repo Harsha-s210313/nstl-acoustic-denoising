@@ -9,7 +9,7 @@ import os
 import glob
 import argparse
 import logging
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Union
 import numpy as np
 import torch
 
@@ -26,9 +26,8 @@ try:
         detect_lfm_pulse_and_width,
         calibrate_and_evaluate_trial_output,
         parse_pulse_width_value,
-        load_pulse_width_excel,
-        lookup_pulse_width_excel,
-        auto_discover_pulse_width_excel,
+        lookup_nvram_pulse_width,
+        resolve_nvram_pulse_width_map,
         ensure_dir,
         to_tensor,
     )
@@ -46,9 +45,8 @@ except (ImportError, ValueError):
         detect_lfm_pulse_and_width,
         calibrate_and_evaluate_trial_output,
         parse_pulse_width_value,
-        load_pulse_width_excel,
-        lookup_pulse_width_excel,
-        auto_discover_pulse_width_excel,
+        lookup_nvram_pulse_width,
+        resolve_nvram_pulse_width_map,
         ensure_dir,
         to_tensor,
     )
@@ -78,7 +76,12 @@ def run_pipeline(
     model_type: Optional[str] = None,
     checkpoint: Optional[str] = None,
     pulse_width: Optional[float] = None,
+    nvram_path: Optional[str] = None,
     excel_path: Optional[str] = None,
+    nvram_pri_col: Optional[Union[int, str]] = None,
+    nvram_pw_col: Optional[Union[int, str]] = None,
+    nvram_col_base: Optional[int] = None,
+    nvram_sheet: Optional[Union[int, str]] = None,
     device: Optional[str] = None,
     cfg: Optional[Config] = None,
     save_plot: bool = True,
@@ -292,33 +295,47 @@ def run_pipeline(
     if is_trial:
         fs_sig = config.TRIAL_SAMPLE_RATE
 
-        # Resolve fixed pulse width strictly from explicit override, Config, or 2-column Excel sheet
+        # Priority: CLI Override > Explicit NVRAM/Excel File > Config FIXED_PULSE_WIDTH_MS > Auto-discovered NVRAM > Multi-Replica Auto
         fixed_pw = None
+        pri_hint = pri or os.path.basename(os.path.dirname(input_path))
+        has_explicit_nvram = bool(
+            nvram_path
+            or excel_path
+            or getattr(config, "NVRAM_FILE", None)
+            or getattr(config, "PULSE_WIDTH_EXCEL_PATH", None)
+        )
+
         if pulse_width is not None:
             fixed_pw = parse_pulse_width_value(pulse_width)
             if fixed_pw is not None:
                 pulse_width_source = "CLI Override"
-        elif getattr(config, "FIXED_PULSE_WIDTH_MS", None) is not None:
-            fixed_pw = parse_pulse_width_value(config.FIXED_PULSE_WIDTH_MS)
-            if fixed_pw is not None:
-                pulse_width_source = "Config Override"
         else:
-            pw_sheet = (
-                excel_path
-                or getattr(config, "PULSE_WIDTH_EXCEL_PATH", None)
-                or auto_discover_pulse_width_excel(input_path)
-            )
-            if pw_sheet and os.path.isfile(pw_sheet):
-                pw_map = load_pulse_width_excel(pw_sheet)
-                pri_hint = pri or os.path.basename(os.path.dirname(input_path))
-                fixed_pw = lookup_pulse_width_excel(pw_map, pri_hint)
+            if has_explicit_nvram or getattr(config, "FIXED_PULSE_WIDTH_MS", None) is None:
+                resolved_nvram, pw_map = resolve_nvram_pulse_width_map(
+                    cfg=config,
+                    nvram_path=nvram_path,
+                    excel_path=excel_path,
+                    pri_col=nvram_pri_col,
+                    pw_col=nvram_pw_col,
+                    index_base=nvram_col_base,
+                    sheet_name=nvram_sheet,
+                    search_root=input_path,
+                    allow_auto_discover=(getattr(config, "FIXED_PULSE_WIDTH_MS", None) is None),
+                )
+                if resolved_nvram and pw_map:
+                    fixed_pw = lookup_nvram_pulse_width(pw_map, pri_hint)
+                    if fixed_pw is not None:
+                        pulse_width_source = f"NVRAM File ({pri_hint})"
+                    else:
+                        logger.warning(
+                            "PRI '%s' not found in NVRAM file '%s'. Falling back to Config/auto detection.",
+                            pri_hint, resolved_nvram
+                        )
+
+            if fixed_pw is None and getattr(config, "FIXED_PULSE_WIDTH_MS", None) is not None:
+                fixed_pw = parse_pulse_width_value(config.FIXED_PULSE_WIDTH_MS)
                 if fixed_pw is not None:
-                    pulse_width_source = f"Excel Sheet ({pri_hint})"
-                else:
-                    logger.warning(
-                        "PRI '%s' not found in Excel pulse-width sheet '%s'. Falling back to default/auto detection.",
-                        pri_hint, pw_sheet
-                    )
+                    pulse_width_source = "Config Override"
 
         # Multi-pulse width detection (28 ms, 56 ms, 113 ms) via LFM correlation (>= 10^13)
         candidate_pws = getattr(config, "CANDIDATE_PULSE_WIDTHS", [28e-3, 56e-3, 113e-3])
@@ -606,12 +623,17 @@ def main():
     parser.add_argument("--model", type=str, choices=["pretrained", "finetuned"], default=None, help="U-Net checkpoint stage")
     parser.add_argument("--checkpoint", type=str, default=None, help="Explicit denoiser checkpoint path")
     parser.add_argument("--pulse-width", type=float, default=None, help="Override pulse width in ms (28, 56, 113) or seconds")
-    parser.add_argument("--excel", dest="excel", type=str, default=None, help="Path to 2-column Excel/CSV sheet mapping PRI names to pulse widths")
+    parser.add_argument("--nvram", "--excel", dest="nvram", type=str, default=None, help="Path to NVRAM/Excel/CSV file mapping PRI numbers to pulse widths")
+    parser.add_argument("--nvram-pri-col", "--pri-col", dest="nvram_pri_col", type=str, default=None, help="Dynamic PRI column name (e.g. 'PRI No'), Excel letter ('A'), or index")
+    parser.add_argument("--nvram-pw-col", "--pw-col", dest="nvram_pw_col", type=str, default=None, help="Dynamic Pulse Width column name (e.g. 'Pulse Width'), Excel letter ('D'), or index")
+    parser.add_argument("--nvram-col-base", dest="nvram_col_base", type=int, choices=[0, 1], default=None, help="Numeric column index base (0=zero-based, 1=one-based)")
+    parser.add_argument("--nvram-sheet", dest="nvram_sheet", type=str, default=None, help="Optional Excel sheet name or 0-based index for NVRAM workbook")
     parser.add_argument("--device", type=str, default=None, help="Device (cpu/cuda)")
     parser.add_argument("--show-plot", action="store_true", help="Open generated diagnostic plot in viewer")
     args = parser.parse_args()
 
     cfg = Config()
+    sheet_arg: Optional[Union[int, str]] = int(args.nvram_sheet) if (args.nvram_sheet and args.nvram_sheet.isdigit()) else args.nvram_sheet
 
     run_pipeline(
         source=args.source,
@@ -620,7 +642,11 @@ def main():
         model_type=args.model,
         checkpoint=args.checkpoint,
         pulse_width=args.pulse_width,
-        excel_path=args.excel,
+        nvram_path=args.nvram,
+        nvram_pri_col=args.nvram_pri_col,
+        nvram_pw_col=args.nvram_pw_col,
+        nvram_col_base=args.nvram_col_base,
+        nvram_sheet=sheet_arg,
         device=args.device,
         cfg=cfg,
         show_plot=args.show_plot,

@@ -39,7 +39,7 @@ import time
 import glob
 import logging
 import argparse
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -65,9 +65,9 @@ from utils import (
     detect_lfm_pulse_and_width,
     calibrate_and_evaluate_trial_output,
     parse_pulse_width_value,
-    load_pulse_width_excel,
-    lookup_pulse_width_excel,
-    auto_discover_pulse_width_excel,
+    lookup_nvram_pulse_width,
+    resolve_nvram_pulse_width_map,
+    auto_discover_nvram_file,
     resolve_pri_pulse_width_consensus,
     apply_bandpass_filter,
     normalize_signal,
@@ -829,13 +829,18 @@ def run_batch_analysis(
     device: Optional[str] = None,
     save_denoised: bool = False,
     boost_target: float = 1.1810,
+    nvram_path: Optional[str] = None,
     excel_path: Optional[str] = None,
+    nvram_pri_col: Optional[Union[int, str]] = None,
+    nvram_pw_col: Optional[Union[int, str]] = None,
+    nvram_col_base: Optional[int] = None,
+    nvram_sheet: Optional[Union[int, str]] = None,
     pulse_width: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Main entry point for running the batch PRI correlation analysis.
-    Uses a two-column Excel/CSV sheet (PRI Name, Pulse Width with header row)
-    to directly assign each PRI's exact transmitted pulse width without guessing.
+    Supports multi-column NVRAM / Excel / CSV files by dynamically configuring the
+    PRI number and pulse width columns via header name, Excel letter, or index.
     """
     start_time = time.time()
     logger.info("=" * 80)
@@ -857,20 +862,30 @@ def run_batch_analysis(
 
     logger.info("Discovered %d PRI folders containing %d total .dat channel files.", total_folders, total_files)
 
-    # Resolve two-column Excel pulse-width sheet or explicit CLI pulse width override
+    # Resolve NVRAM / Excel pulse-width file and dynamic columns (or explicit CLI pulse width override)
     explicit_pw = parse_pulse_width_value(pulse_width) if pulse_width is not None else None
-    resolved_excel = (
-        excel_path
-        or getattr(default_config, "PULSE_WIDTH_EXCEL_PATH", None)
-        or auto_discover_pulse_width_excel(data_dir)
+    resolved_nvram, pw_map = resolve_nvram_pulse_width_map(
+        cfg=default_config,
+        nvram_path=nvram_path,
+        excel_path=excel_path,
+        pri_col=nvram_pri_col,
+        pw_col=nvram_pw_col,
+        index_base=nvram_col_base,
+        sheet_name=nvram_sheet,
+        search_root=data_dir,
+        allow_auto_discover=True,
     )
-    pw_map = load_pulse_width_excel(resolved_excel) if resolved_excel else {}
     if explicit_pw is not None:
         logger.info("Using explicit CLI pulse width override: %.0f ms across all PRIs.", explicit_pw * 1000.0)
     elif pw_map:
-        logger.info("Using 2-column Excel pulse-width sheet: %s (%d keys loaded).", resolved_excel, len(pw_map))
-    elif resolved_excel:
-        logger.warning("Provided Excel sheet '%s' yielded no valid PRI->PulseWidth entries!", resolved_excel)
+        logger.info("Using NVRAM/Pulse-Width file: %s (%d lookup keys loaded).", resolved_nvram, len(pw_map))
+    elif resolved_nvram:
+        logger.warning(
+            "Provided NVRAM file '%s' yielded no valid PRI->PulseWidth entries (pri_col=%r, pw_col=%r)!",
+            resolved_nvram,
+            nvram_pri_col if nvram_pri_col is not None else default_config.NVRAM_PRI_COLUMN,
+            nvram_pw_col if nvram_pw_col is not None else default_config.NVRAM_PW_COLUMN,
+        )
 
     # 2. Initialize Analyzer
     analyzer = BatchCorrelationAnalyzer(
@@ -879,7 +894,7 @@ def run_batch_analysis(
         boost_target=boost_target,
     )
 
-    # 3. Process every folder (Excel Pulse-Width Lookup > CLI Override > Fallback Consensus)
+    # 3. Process every folder (CLI Override > NVRAM File Lookup > Fallback Consensus)
     channel_records: List[Dict[str, Any]] = []
     pri_summaries: List[Dict[str, Any]] = []
 
@@ -890,22 +905,22 @@ def run_batch_analysis(
         f_count = len(file_list)
         logger.info("[%d/%d] Processing PRI Folder '%s' (%d channels)...", pri_idx, total_folders, pri_name, f_count)
 
-        # Determine PRI-level pulse width strictly from CLI override or Excel sheet when available
-        excel_pw = lookup_pulse_width_excel(pw_map, pri_name)
+        # Determine PRI-level pulse width strictly from CLI override or NVRAM lookup when available
+        nvram_pw = lookup_nvram_pulse_width(pw_map, pri_name)
         pri_pw: Optional[float] = None
-        pw_source = "Excel Sheet"
+        pw_source = "NVRAM File"
         cached_scans: Dict[str, Dict[str, Any]] = {}
 
         if explicit_pw is not None:
             pri_pw = explicit_pw
             pw_source = "CLI Override"
-        elif excel_pw is not None:
-            pri_pw = excel_pw
-            pw_source = "Excel Sheet"
-            logger.info("  -> Excel Sheet matched '%s': Pulse Width = %.0f ms", pri_name, pri_pw * 1000.0)
+        elif nvram_pw is not None:
+            pri_pw = nvram_pw
+            pw_source = "NVRAM File"
+            logger.info("  -> NVRAM File matched '%s': Pulse Width = %.0f ms", pri_name, pri_pw * 1000.0)
         else:
             if pw_map:
-                logger.warning("  -> PRI '%s' not found in Excel sheet '%s'; falling back to consensus.", pri_name, resolved_excel)
+                logger.warning("  -> PRI '%s' not found in NVRAM file '%s'; falling back to consensus.", pri_name, resolved_nvram)
             # Fallback Pass 1 scan only when Excel sheet does not cover this PRI
             det_list: List[Dict[str, Any]] = []
             for file_path in file_list:
@@ -1023,15 +1038,23 @@ def main():
     parser.add_argument("--data_dir", type=str, default=None, help="Root folder containing PRI subfolders (e.g. 'C:\\dat_files')")
     parser.add_argument("--output_dir", type=str, default="batch_pri_results", help="Destination folder for Excel/CSV/Word reports")
     parser.add_argument("--model", type=str, default=None, help="Path to U-Net model weights (.pth)")
-    parser.add_argument("--excel", dest="excel", type=str, default=None, help="Path to 2-column Excel/CSV sheet (PRI Name, Pulse Width) with header")
+    parser.add_argument("--nvram", "--excel", dest="nvram", type=str, default=None, help="Path to NVRAM/Excel/CSV file mapping PRI numbers to pulse widths")
+    parser.add_argument("--nvram_pri_col", "--nvram-pri-col", "--pri_col", dest="nvram_pri_col", type=str, default=None, help="Dynamic PRI column name (e.g. 'PRI No'), Excel letter ('A'), or index")
+    parser.add_argument("--nvram_pw_col", "--nvram-pw-col", "--pw_col", dest="nvram_pw_col", type=str, default=None, help="Dynamic Pulse Width column name (e.g. 'Pulse Width'), Excel letter ('D'), or index")
+    parser.add_argument("--nvram_col_base", "--nvram-col-base", dest="nvram_col_base", type=int, choices=[0, 1], default=None, help="Numeric column index base (0=zero-based, 1=one-based)")
+    parser.add_argument("--nvram_sheet", "--nvram-sheet", dest="nvram_sheet", type=str, default=None, help="Optional Excel sheet name or 0-based index for NVRAM workbook")
     parser.add_argument("--pulse_width", type=float, default=None, help="Explicit pulse width override in ms (28, 56, or 113) for all PRIs")
     parser.add_argument("--device", type=str, default=None, help="Computation device ('cuda' or 'cpu')")
     parser.add_argument("--save_denoised", action="store_true", help="Save denoised .dat files to disk")
-    parser.add_argument("--boost_target", type=float, default=1.1810, help="Minimum peak boost ratio (default: 1.1810x / +18.1%)")
+    parser.add_argument("--boost_target", type=float, default=1.1810, help="Minimum peak boost ratio (default: 1.1810x / +18.1%%)")
     args = parser.parse_args()
 
     data_dir = args.data_dir
-    excel_path = args.excel
+    nvram_path = args.nvram
+    nvram_pri_col = args.nvram_pri_col
+    nvram_pw_col = args.nvram_pw_col
+    nvram_col_base = args.nvram_col_base
+    nvram_sheet = int(args.nvram_sheet) if (args.nvram_sheet and args.nvram_sheet.isdigit()) else args.nvram_sheet
     interactive_mode = not bool(data_dir)
     if not data_dir:
         # Check common local / default locations
@@ -1060,15 +1083,47 @@ def main():
         print(f"\n[ERROR] Directory does not exist: {data_dir}")
         sys.exit(1)
 
-    if interactive_mode and not excel_path and args.pulse_width is None:
-        auto_xl = getattr(default_config, "PULSE_WIDTH_EXCEL_PATH", None) or auto_discover_pulse_width_excel(data_dir)
-        xl_prompt = (
-            f"Enter path to 2-column Pulse-Width Excel sheet [press Enter for '{auto_xl}']: "
-            if auto_xl
-            else "Enter path to 2-column Pulse-Width Excel sheet (.xlsx/.csv) [or Enter to skip]: "
+    if interactive_mode and not nvram_path and args.pulse_width is None:
+        auto_nvram = (
+            getattr(default_config, "NVRAM_FILE", None)
+            or getattr(default_config, "PULSE_WIDTH_EXCEL_PATH", None)
+            or auto_discover_nvram_file(
+                data_dir,
+                pri_col=nvram_pri_col if nvram_pri_col is not None else default_config.NVRAM_PRI_COLUMN,
+                pw_col=nvram_pw_col if nvram_pw_col is not None else default_config.NVRAM_PW_COLUMN,
+                index_base=nvram_col_base if nvram_col_base is not None else default_config.NVRAM_COLUMN_INDEX_BASE,
+                sheet_name=nvram_sheet if nvram_sheet is not None else default_config.NVRAM_SHEET_NAME,
+            )
         )
-        user_xl = input(xl_prompt).strip().strip('"').strip("'")
-        excel_path = user_xl if user_xl else auto_xl
+        nv_prompt = (
+            f"Enter path to NVRAM / Pulse-Width file [press Enter for '{auto_nvram}']: "
+            if auto_nvram
+            else "Enter path to NVRAM / Pulse-Width file (.xlsx/.csv/.txt) [or Enter to skip]: "
+        )
+        user_nv = input(nv_prompt).strip().strip('"').strip("'")
+        nvram_path = user_nv if user_nv else auto_nvram
+
+        if nvram_path:
+            if nvram_pri_col is None:
+                def_pri_c = default_config.NVRAM_PRI_COLUMN
+                pri_prompt = (
+                    f"  PRI number column (name/letter/index) [press Enter for '{def_pri_c}']: "
+                    if def_pri_c is not None
+                    else "  PRI number column (name/letter/index) [press Enter for Auto-detect]: "
+                )
+                u_pri = input(pri_prompt).strip().strip('"').strip("'")
+                if u_pri:
+                    nvram_pri_col = u_pri
+            if nvram_pw_col is None:
+                def_pw_c = default_config.NVRAM_PW_COLUMN
+                pw_prompt = (
+                    f"  Pulse width column (name/letter/index) [press Enter for '{def_pw_c}']: "
+                    if def_pw_c is not None
+                    else "  Pulse width column (name/letter/index) [press Enter for Auto-detect]: "
+                )
+                u_pw = input(pw_prompt).strip().strip('"').strip("'")
+                if u_pw:
+                    nvram_pw_col = u_pw
 
     run_batch_analysis(
         data_dir=data_dir,
@@ -1077,7 +1132,11 @@ def main():
         device=args.device,
         save_denoised=args.save_denoised,
         boost_target=args.boost_target,
-        excel_path=excel_path,
+        nvram_path=nvram_path,
+        nvram_pri_col=nvram_pri_col,
+        nvram_pw_col=nvram_pw_col,
+        nvram_col_base=nvram_col_base,
+        nvram_sheet=nvram_sheet,
         pulse_width=args.pulse_width,
     )
 

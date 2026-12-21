@@ -504,28 +504,39 @@ def parse_pulse_width_value(val: Any) -> Optional[float]:
     """
     Parse a pulse width specification (e.g. 56, '56ms', '56 ms', 0.056, '113ms', '28ms')
     and return duration in seconds (0.028, 0.056, or 0.113), or None if unparseable.
+    Strictly validates full token format so table headers like 'PW (28/56/113 ms)' are never misparsed.
     """
-    if val is None:
+    if val is None or isinstance(val, bool):
         return None
     if isinstance(val, (int, float)):
+        if np.isnan(val) or np.isinf(val):
+            return None
         v = float(val)
+        is_explicit_sec = False
     else:
         import re
         s = str(val).strip().lower()
         if not s:
             return None
-        m = re.search(r"([0-9]+(?:\.[0-9]+)?)", s)
+        m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*(msec|ms|sec|s)?", s)
         if not m:
             return None
         v = float(m.group(1))
-        if "ms" in s and v < 1.0:
+        unit = m.group(2) or ""
+        is_explicit_sec = unit in ("s", "sec")
+        if unit in ("ms", "msec"):
             v = v * 1e-3
-            return v if v > 0 else None
+            if v <= 0:
+                return None
+            for std_pw in (28e-3, 56e-3, 113e-3):
+                if abs(v - std_pw) <= 0.003:
+                    return std_pw
+            return v
 
     if v <= 0:
         return None
-    # If specified in milliseconds (e.g. 28, 56, 113)
-    if v >= 1.0:
+    # Convert milliseconds (e.g. 28, 56, 113) unless unit was explicitly seconds
+    if (not is_explicit_sec) and v >= 1.0:
         v = v * 1e-3
 
     # Snap cleanly if within 3ms of standard naval candidate pulse widths
@@ -539,6 +550,8 @@ def _normalize_pri_key(name: str) -> str:
     """Normalize PRI identifier (e.g., 'PRI_01', 'pri 1', '1', '1.0' -> 'pri_1')."""
     import re
     s = os.path.basename(str(name).strip().rstrip("/\\")).lower()
+    if s.startswith("#"):
+        s = s[1:].strip()
     m = re.search(r"pri[_\-\s]*0*(\d+)", s)
     if m:
         return f"pri_{int(m.group(1))}"
@@ -548,153 +561,380 @@ def _normalize_pri_key(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", s).strip("_")
 
 
-def load_pulse_width_excel(excel_path: Optional[str]) -> Dict[str, float]:
-    """
-    Load a two-column Excel/CSV/TXT sheet mapping PRI folder names (col 1) to
-    transmitted pulse widths (col 2), with a header row on top.
-    Supports .xlsx, .xlsm, .xls, .csv, .tsv, .txt, and .json files.
-    """
-    mapping: Dict[str, float] = {}
-    if not excel_path or not os.path.isfile(excel_path):
-        return mapping
+def _excel_col_letter_to_index(spec: str) -> Optional[int]:
+    """Convert Excel-style column letters ('A'->0, 'B'->1, ..., 'AA'->26), else None."""
+    s = str(spec).strip().upper()
+    if not s or len(s) > 3 or not (s.isascii() and s.isalpha()):
+        return None
+    idx = 0
+    for ch in s:
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return idx - 1
 
-    ext = os.path.splitext(excel_path)[1].lower()
+
+def _normalize_header(h: str) -> str:
+    """Normalize a column header string for resilient case-insensitive matching."""
+    import re
+    return re.sub(r"[^a-z0-9]+", "_", str(h).strip().lower()).strip("_")
+
+
+def _resolve_single_column_spec(
+    col_spec: Optional[Union[int, str]],
+    header_row: Optional[Sequence[str]],
+    num_cols: int,
+    index_base: int = 0,
+    priority_tokens: Sequence[str] = (),
+    forbidden_tokens: Sequence[str] = (),
+    exclude_idx: Optional[int] = None,
+) -> Optional[int]:
+    """
+    Resolve a dynamic column specifier (None=auto, int index, numeric str, Excel letter 'A'..'Z',
+    or column header name/substring) to a 0-based column index.
+    """
+    import re
+
+    if num_cols <= 0:
+        return None
+
+    norm_headers = [_normalize_header(h) for h in header_row] if header_row else []
+    raw_headers = [str(h).strip().lower() for h in header_row] if header_row else []
+
+    if col_spec is not None and not (isinstance(col_spec, str) and not col_spec.strip()):
+        if isinstance(col_spec, bool):
+            return None
+        if isinstance(col_spec, int):
+            idx = int(col_spec) - index_base
+            return idx if 0 <= idx < num_cols else None
+
+        spec_str = str(col_spec).strip()
+        spec_low = spec_str.lower()
+        spec_norm = _normalize_header(spec_str)
+
+        # 1. Exact header match first
+        for idx, (rh, nh) in enumerate(zip(raw_headers, norm_headers)):
+            if idx == exclude_idx:
+                continue
+            if rh == spec_low or (spec_norm and nh == spec_norm):
+                return idx
+
+        # 2. Explicit numeric index ('0', '3', 'col3', 'col_2')
+        m_num = re.fullmatch(r"(?:col(?:umn)?[_\-\s]*)?(\d+)", spec_low)
+        if m_num:
+            idx = int(m_num.group(1)) - index_base
+            return idx if 0 <= idx < num_cols else None
+
+        # 3. Single Excel letter ('A', 'B', ..., 'Z') before substring search to avoid partial collisions
+        if len(spec_str) == 1 and spec_str.isascii() and spec_str.isalpha():
+            idx = _excel_col_letter_to_index(spec_str)
+            return idx if (idx is not None and 0 <= idx < num_cols) else None
+
+        # 4. Header substring / token match (for multi-char names like 'Pulse Width', 'Tx_PW')
+        if norm_headers:
+            for idx, (rh, nh) in enumerate(zip(raw_headers, norm_headers)):
+                if idx == exclude_idx:
+                    continue
+                if spec_low in rh or (spec_norm and spec_norm in nh):
+                    return idx
+
+        # 5. Multi-letter Excel column ('AA', 'AB', ...) if within table width
+        letter_idx = _excel_col_letter_to_index(spec_str)
+        if letter_idx is not None and 0 <= letter_idx < num_cols:
+            return letter_idx
+
+        return None
+
+    # Automatic column detection from header tokens
+    if not norm_headers:
+        return None
+
+    for tok in priority_tokens:
+        tok_norm = _normalize_header(tok)
+        # Prefer exact normalized header match, then word/underscore token, then substring
+        for pass_mode in range(3):
+            for idx, nh in enumerate(norm_headers):
+                if idx == exclude_idx or not nh:
+                    continue
+                if any(bad in nh for bad in forbidden_tokens):
+                    continue
+                if pass_mode == 0 and nh == tok_norm:
+                    return idx
+                if pass_mode == 1 and tok_norm in nh.split("_"):
+                    return idx
+                if pass_mode == 2 and tok_norm in nh:
+                    return idx
+    return None
+
+
+def _read_nvram_table_rows(
+    file_path: str,
+    sheet_name: Optional[Union[int, str]] = None,
+    pri_col: Optional[Union[int, str]] = None,
+    pw_col: Optional[Union[int, str]] = None,
+) -> Tuple[List[List[str]], Optional[Dict[str, float]]]:
+    """
+    Read raw tabular rows (or direct JSON mapping) from an NVRAM or Excel/CSV/TXT/DAT file.
+    Returns (rows, json_direct_map).
+    """
+    ext = os.path.splitext(file_path)[1].lower()
     rows: List[List[str]] = []
 
-    try:
-        if ext == ".json":
-            import json
-            with open(excel_path, "r", encoding="utf-8") as f:
-                obj = json.load(f)
-            if isinstance(obj, dict):
-                for k, v in obj.items():
-                    pw = parse_pulse_width_value(v)
-                    if pw is not None:
-                        mapping[str(k).strip().lower()] = pw
-                        mapping[_normalize_pri_key(str(k))] = pw
-            elif isinstance(obj, list):
+    if ext == ".json":
+        import json
+        direct_map: Dict[str, float] = {}
+        with open(file_path, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                pw = parse_pulse_width_value(v)
+                if pw is not None:
+                    direct_map[str(k).strip().lower()] = pw
+                    direct_map[_normalize_pri_key(str(k))] = pw
+            return [], direct_map
+        elif isinstance(obj, list):
+            if obj and isinstance(obj[0], dict):
+                all_keys: List[str] = []
                 for item in obj:
                     if isinstance(item, dict):
-                        pri_v = item.get("pri") or item.get("PRI") or item.get("pri_folder") or item.get("folder")
-                        pw_v = item.get("pulse_width") or item.get("pw") or item.get("pulse_width_ms") or item.get("duration")
-                        pw = parse_pulse_width_value(pw_v)
-                        if pri_v is not None and pw is not None:
-                            mapping[str(pri_v).strip().lower()] = pw
-                            mapping[_normalize_pri_key(str(pri_v))] = pw
-            return mapping
+                        for k in item.keys():
+                            if str(k) not in all_keys:
+                                all_keys.append(str(k))
+                rows.append(all_keys)
+                for item in obj:
+                    if isinstance(item, dict):
+                        rows.append(["" if item.get(k) is None else str(item.get(k)).strip() for k in all_keys])
+            elif obj and isinstance(obj[0], list):
+                rows = [["" if c is None else str(c).strip() for c in r] for r in obj]
+            return rows, None
+        return [], direct_map
 
-        elif ext in (".xlsx", ".xlsm"):
-            import openpyxl
-            wb = openpyxl.load_workbook(excel_path, data_only=True, read_only=True)
-            try:
-                for ws in wb.worksheets:
-                    for row in ws.iter_rows(values_only=True):
-                        if row and any(c is not None and str(c).strip() != "" for c in row):
-                            rows.append(["" if c is None else str(c).strip() for c in row])
-                    if rows:
-                        break  # Read the primary active sheet with PRI->PW columns
-            finally:
-                wb.close()
-        elif ext == ".xls":
-            try:
-                import pandas as pd
-                df = pd.read_excel(excel_path, header=None)
-                for _, r in df.iterrows():
-                    vals = ["" if (v is None or (isinstance(v, float) and np.isnan(v))) else str(v).strip() for v in r.tolist()]
-                    if any(vals):
-                        rows.append(vals)
-            except Exception as exc:
-                logger.warning("Failed reading legacy .xls file '%s': %s", excel_path, exc)
-                return mapping
-        else:
-            import csv
-            with open(excel_path, "r", encoding="utf-8-sig", errors="replace") as f:
-                sample = f.read(4096)
-                f.seek(0)
-                if "," in sample or "\t" in sample:
-                    delim = "\t" if ("\t" in sample and "," not in sample) else ","
-                    reader = csv.reader(f, delimiter=delim)
-                    rows = [[c.strip() for c in r] for r in reader if r and any(c.strip() for c in r)]
+    if ext in (".xlsx", ".xlsm"):
+        import openpyxl
+        wb = openpyxl.load_workbook(file_path, data_only=True, read_only=True)
+        try:
+            sheets = list(wb.worksheets)
+            selected_sheets = sheets
+            if isinstance(sheet_name, int):
+                if 0 <= sheet_name < len(sheets):
+                    selected_sheets = [sheets[sheet_name]]
                 else:
-                    for line in f:
-                        cleaned = line.strip()
-                        if not cleaned or cleaned.startswith("#"):
-                            continue
-                        parts = cleaned.replace(":", " ").replace("=", " ").split()
-                        if parts:
-                            rows.append(parts)
-    except Exception as e:
-        logger.warning("Failed parsing Pulse-Width Excel/table file '%s': %s", excel_path, e)
+                    logger.warning("NVRAM sheet index %d out of range for '%s' (%d sheets).", sheet_name, file_path, len(sheets))
+                    return [], None
+            elif isinstance(sheet_name, str) and sheet_name.strip():
+                target = sheet_name.strip().lower()
+                matched = [ws for ws in sheets if ws.title.strip().lower() == target]
+                if not matched:
+                    logger.warning("NVRAM sheet '%s' not found in '%s'. Available: %s", sheet_name, file_path, [s.title for s in sheets])
+                    return [], None
+                selected_sheets = matched
+
+            # Score/read non-empty sheets; if multiple sheets and sheet_name is None, prefer sheet with matching header/spec
+            pri_spec_low = str(pri_col).strip().lower() if isinstance(pri_col, str) else ""
+            pw_spec_low = str(pw_col).strip().lower() if isinstance(pw_col, str) else ""
+            first_nonempty: Optional[List[List[str]]] = None
+            for ws in selected_sheets:
+                ws_rows: List[List[str]] = []
+                for row in ws.iter_rows(values_only=True):
+                    if row and any(c is not None and str(c).strip() != "" for c in row):
+                        ws_rows.append(["" if c is None else str(c).strip() for c in row])
+                if not ws_rows:
+                    continue
+                if first_nonempty is None:
+                    first_nonempty = ws_rows
+                if sheet_name is not None:
+                    return ws_rows, None
+                head_text = " ".join(" ".join(r).lower() for r in ws_rows[:10])
+                has_custom = (not pri_spec_low or pri_spec_low in head_text) and (not pw_spec_low or pw_spec_low in head_text)
+                if (pri_spec_low or pw_spec_low) and has_custom:
+                    return ws_rows, None
+                if "pri" in head_text and ("pw" in head_text or "pulse" in head_text or "width" in head_text):
+                    return ws_rows, None
+            return (first_nonempty or []), None
+        finally:
+            wb.close()
+
+    if ext == ".xls":
+        import pandas as pd
+        sheet_arg: Any = 0 if sheet_name is None else sheet_name
+        df = pd.read_excel(file_path, sheet_name=sheet_arg, header=None)
+        for _, r in df.iterrows():
+            vals = ["" if (v is None or (isinstance(v, float) and np.isnan(v))) else str(v).strip() for v in r.tolist()]
+            if any(vals):
+                rows.append(vals)
+        return rows, None
+
+    # CSV, TSV, TXT, DAT delimited or whitespace NVRAM table
+    import csv
+    with open(file_path, "r", encoding="utf-8-sig", errors="replace") as f:
+        raw_lines = [ln for ln in f if ln.strip() and not ln.lstrip().startswith(("#", "//"))]
+    if not raw_lines:
+        return [], None
+
+    sample = "\n".join(raw_lines[:20])
+    delim = None
+    for cand_d in ("\t", ",", ";", "|"):
+        if cand_d in sample:
+            delim = cand_d
+            break
+
+    if delim is not None:
+        reader = csv.reader(raw_lines, delimiter=delim)
+        rows = [[c.strip() for c in r] for r in reader if r and any(c.strip() for c in r)]
+    else:
+        for ln in raw_lines:
+            parts = ln.strip().split()
+            if parts:
+                rows.append(parts)
+    return rows, None
+
+
+def _select_nvram_columns(
+    rows: List[List[str]],
+    pri_col: Optional[Union[int, str]] = None,
+    pw_col: Optional[Union[int, str]] = None,
+    index_base: int = 0,
+) -> Tuple[Optional[int], Optional[int], int]:
+    """
+    Dynamically determine (pri_col_idx, pw_col_idx, data_start_row) from parsed NVRAM table rows.
+    Supports headerless 2-column tables as well as multi-column NVRAM files with arbitrary headers or column order.
+    """
+    pri_tokens = ("pri_number", "pri_num", "pri_no", "pri_name", "pri_id", "pri", "folder", "name", "id")
+    pw_tokens = ("pulse_width", "pulsewidth", "tx_pw", "pw_ms", "pw", "pulse_dur", "pulse", "duration", "width")
+    pw_forbidden = ("bandwidth", "band_width", "beamwidth", "beam_width")
+
+    scan_limit = min(15, len(rows))
+    pri_is_name = isinstance(pri_col, str) and not (pri_col.strip().isdigit() or (len(pri_col.strip()) == 1 and pri_col.strip().isalpha()))
+    pw_is_name = isinstance(pw_col, str) and not (pw_col.strip().isdigit() or (len(pw_col.strip()) == 1 and pw_col.strip().isalpha()))
+
+    # 1. Search candidate rows for a header matching both requested/auto-detected PRI & PW columns
+    for r_idx in range(scan_limit):
+        row = rows[r_idx]
+        if len(row) < 2:
+            continue
+        c_pri = _resolve_single_column_spec(pri_col, row, len(row), index_base, pri_tokens)
+        c_pw = _resolve_single_column_spec(pw_col, row, len(row), index_base, pw_tokens, pw_forbidden, exclude_idx=c_pri)
+        # Re-resolve c_pri if needed while excluding c_pw
+        if c_pri is None and c_pw is not None:
+            c_pri = _resolve_single_column_spec(pri_col, row, len(row), index_base, pri_tokens, exclude_idx=c_pw)
+
+        row_looks_header = parse_pulse_width_value(row[c_pw]) is None if c_pw is not None else True
+        if c_pri is not None and c_pw is not None and c_pri != c_pw:
+            # If columns were auto-detected from headers (or requested by header name), confirm header row
+            if (pri_col is None or pri_is_name) or (pw_col is None or pw_is_name) or row_looks_header:
+                return c_pri, c_pw, r_idx + 1 if row_looks_header else r_idx
+
+    # 2. If explicit numeric indices or Excel letters were given, resolve against widest data row
+    if pri_col is not None and pw_col is not None:
+        max_cols = max((len(r) for r in rows), default=0)
+        c_pri = _resolve_single_column_spec(pri_col, rows[0] if rows else None, max_cols, index_base)
+        c_pw = _resolve_single_column_spec(pw_col, rows[0] if rows else None, max_cols, index_base, exclude_idx=c_pri)
+        if c_pri is not None and c_pw is not None and c_pri != c_pw:
+            start_r = 1 if (len(rows[0]) > c_pw and parse_pulse_width_value(rows[0][c_pw]) is None) else 0
+            return c_pri, c_pw, start_r
+        return None, None, 0
+
+    # 3. Fallback strictly for simple 2-column tables without recognized headers
+    if rows and len(rows[0]) == 2 and pri_col is None and pw_col is None:
+        start_r = 0 if parse_pulse_width_value(rows[0][1]) is not None else 1
+        return 0, 1, start_r
+
+    return None, None, 0
+
+
+def load_nvram_pulse_widths(
+    nvram_path: Optional[str],
+    pri_col: Optional[Union[int, str]] = None,
+    pw_col: Optional[Union[int, str]] = None,
+    index_base: int = 0,
+    sheet_name: Optional[Union[int, str]] = None,
+) -> Dict[str, float]:
+    """
+    Load an NVRAM or Excel/CSV/TXT/DAT/JSON file mapping PRI identifiers to pulse widths.
+    Supports multi-column files containing extra metadata columns by resolving `pri_col`
+    and `pw_col` dynamically via header names, Excel column letters ('A', 'D'), numeric
+    indices (0-based or 1-based via `index_base`), or automatic header detection.
+    """
+    mapping: Dict[str, float] = {}
+    if not nvram_path or not os.path.isfile(nvram_path):
         return mapping
+
+    try:
+        rows, direct_map = _read_nvram_table_rows(
+            nvram_path,
+            sheet_name=sheet_name,
+            pri_col=pri_col,
+            pw_col=pw_col,
+        )
+    except Exception as e:
+        logger.warning("Failed reading NVRAM/Pulse-Width file '%s': %s", nvram_path, e)
+        return mapping
+
+    if direct_map is not None:
+        if direct_map:
+            logger.info("Loaded NVRAM Pulse-Width mappings from JSON '%s' (%d keys)", nvram_path, len(direct_map))
+        return direct_map
 
     if not rows:
         return mapping
 
-    # Default for standard 2-column sheet: Col 0 = PRI Name, Col 1 = Pulse Width, Row 0 = Header
-    pri_col = 0
-    pw_col = 1 if len(rows[0]) > 1 else 0
-    start_row = 0
-
-    header_lower = [c.lower() for c in rows[0]]
-    # Row 0 is treated as a header if column pw_col does not already parse as a valid pulse width
-    # OR if any header token explicitly names a column.
-    row0_pw_valid = (len(rows[0]) > pw_col) and (parse_pulse_width_value(rows[0][pw_col]) is not None)
-    has_header_tokens = any(
-        any(tok in h for tok in ("pri", "folder", "name", "pulse", "pw", "width", "dur", "ms"))
-        for h in header_lower
+    pri_idx, pw_idx, start_row = _select_nvram_columns(
+        rows,
+        pri_col=pri_col,
+        pw_col=pw_col,
+        index_base=index_base,
     )
-
-    if (not row0_pw_valid) or has_header_tokens:
-        start_row = 1
-        found_pri = False
-        found_pw = False
-        for idx, h in enumerate(header_lower):
-            if not found_pri and (h == "id" or h.endswith("_id") or any(tok in h for tok in ("pri", "folder", "name"))):
-                pri_col = idx
-                found_pri = True
-            elif not found_pw and any(tok in h for tok in ("pw", "pulse", "width", "dur")):
-                pw_col = idx
-                found_pw = True
-        # Ensure pri_col and pw_col never collide on a 2-column sheet
-        if pri_col == pw_col and len(rows[0]) >= 2:
-            pri_col, pw_col = 0, 1
+    if pri_idx is None or pw_idx is None or pri_idx == pw_idx:
+        sample_cols = rows[0] if rows else []
+        logger.warning(
+            "Could not resolve NVRAM columns (pri_col=%r, pw_col=%r, index_base=%d) in '%s'. Row 0 columns: %s",
+            pri_col, pw_col, index_base, nvram_path, sample_cols,
+        )
+        return mapping
 
     loaded_entries = 0
     for row in rows[start_row:]:
-        if len(row) <= max(pri_col, pw_col):
+        if len(row) <= max(pri_idx, pw_idx):
             continue
-        pri_raw = row[pri_col].strip()
-        pw = parse_pulse_width_value(row[pw_col])
+        pri_raw = row[pri_idx].strip()
+        pw = parse_pulse_width_value(row[pw_idx])
         if pri_raw and pw is not None:
             mapping[pri_raw.lower()] = pw
             mapping[_normalize_pri_key(pri_raw)] = pw
             loaded_entries += 1
 
     if mapping:
-        logger.info("Loaded Pulse-Width mappings for %d PRIs from %s", loaded_entries, excel_path)
+        logger.info(
+            "Loaded NVRAM/Pulse-Width mappings for %d PRIs from '%s' (PRI col #%d, PW col #%d)",
+            loaded_entries, nvram_path, pri_idx, pw_idx,
+        )
     return mapping
 
 
-def lookup_pulse_width_excel(pw_map: Optional[Dict[str, float]], pri_name: str) -> Optional[float]:
-    """Look up pulse width in seconds from an Excel mapping for a PRI folder or path."""
-    if not pw_map or not pri_name:
+def lookup_nvram_pulse_width(nvram_map: Optional[Dict[str, float]], pri_name: str) -> Optional[float]:
+    """Look up pulse width in seconds from a loaded NVRAM/Excel mapping for a PRI folder or path."""
+    if not nvram_map or not pri_name:
         return None
     raw_lower = pri_name.strip().lower()
-    if raw_lower in pw_map:
-        return pw_map[raw_lower]
+    if raw_lower in nvram_map:
+        return nvram_map[raw_lower]
     leaf = os.path.basename(pri_name.strip().rstrip("/\\")).lower()
-    if leaf in pw_map:
-        return pw_map[leaf]
+    if leaf in nvram_map:
+        return nvram_map[leaf]
     norm_key = _normalize_pri_key(pri_name)
-    if norm_key in pw_map:
-        return pw_map[norm_key]
+    if norm_key in nvram_map:
+        return nvram_map[norm_key]
     return None
 
 
-def auto_discover_pulse_width_excel(search_root: str) -> Optional[str]:
+def auto_discover_nvram_file(
+    search_root: str,
+    pri_col: Optional[Union[int, str]] = None,
+    pw_col: Optional[Union[int, str]] = None,
+    index_base: int = 0,
+    sheet_name: Optional[Union[int, str]] = None,
+) -> Optional[str]:
     """
-    Auto-discover a user-supplied two-column Excel/CSV pulse-width sheet inside search_root
-    or its parent folder, ignoring generated output workbooks.
+    Auto-discover a user-supplied NVRAM or Excel/CSV pulse-width file inside `search_root`
+    or its parent folder, ignoring generated output workbooks and channel .dat signals.
     """
     if not search_root or not os.path.exists(search_root):
         return None
@@ -707,8 +947,9 @@ def auto_discover_pulse_width_excel(search_root: str) -> Optional[str]:
         "pri_correlation_all_channels",
         "pri_correlation_folder_summary",
     )
-    preferred_tokens = ("pulse", "pw", "width", "pri_list", "metadata")
-    exts = (".xlsx", ".xlsm", ".xls", ".csv")
+    preferred_tokens = ("nvram", "pulse", "pw", "width", "pri_list", "metadata")
+    table_exts = (".xlsx", ".xlsm", ".xls", ".csv", ".tsv")
+    text_exts = (".txt",)
 
     preferred_cands: List[str] = []
     fallback_cands: List[str] = []
@@ -719,9 +960,11 @@ def auto_discover_pulse_width_excel(search_root: str) -> Optional[str]:
         try:
             for fname in sorted(os.listdir(d)):
                 low = fname.lower()
-                if not low.endswith(exts) or low.startswith("~$"):
+                if low.startswith("~$") or any(low.startswith(pref) for pref in excluded_prefixes):
                     continue
-                if any(low.startswith(pref) for pref in excluded_prefixes):
+                is_table = low.endswith(table_exts)
+                is_tagged_txt = low.endswith(text_exts) and any(tok in low for tok in preferred_tokens)
+                if not (is_table or is_tagged_txt):
                     continue
                 full_p = os.path.join(d, fname)
                 if not os.path.isfile(full_p):
@@ -734,9 +977,89 @@ def auto_discover_pulse_width_excel(search_root: str) -> Optional[str]:
             continue
 
     for cand in preferred_cands + fallback_cands:
-        if load_pulse_width_excel(cand):
+        if load_nvram_pulse_widths(cand, pri_col=pri_col, pw_col=pw_col, index_base=index_base, sheet_name=sheet_name):
             return cand
     return None
+
+
+def resolve_nvram_pulse_width_map(
+    cfg: Optional[Config] = None,
+    nvram_path: Optional[str] = None,
+    excel_path: Optional[str] = None,
+    pri_col: Optional[Union[int, str]] = None,
+    pw_col: Optional[Union[int, str]] = None,
+    index_base: Optional[int] = None,
+    sheet_name: Optional[Union[int, str]] = None,
+    search_root: Optional[str] = None,
+    allow_auto_discover: bool = True,
+) -> Tuple[Optional[str], Dict[str, float]]:
+    """
+    Shared resolver used by both inference.py and batch_pri_correlation_analysis.py
+    to pick the NVRAM/Excel source path and parse PRI->PW mappings using dynamic columns.
+    """
+    eff_pri_col = pri_col if pri_col is not None else (getattr(cfg, "NVRAM_PRI_COLUMN", None) if cfg else None)
+    eff_pw_col = pw_col if pw_col is not None else (getattr(cfg, "NVRAM_PW_COLUMN", None) if cfg else None)
+    eff_base = index_base if index_base is not None else (getattr(cfg, "NVRAM_COLUMN_INDEX_BASE", 0) if cfg else 0)
+    eff_sheet = sheet_name if sheet_name is not None else (getattr(cfg, "NVRAM_SHEET_NAME", None) if cfg else None)
+
+    explicit_path = (
+        nvram_path
+        or excel_path
+        or (getattr(cfg, "NVRAM_FILE", None) if cfg else None)
+        or (getattr(cfg, "PULSE_WIDTH_EXCEL_PATH", None) if cfg else None)
+    )
+    resolved_path = explicit_path
+    if not resolved_path and allow_auto_discover and search_root:
+        resolved_path = auto_discover_nvram_file(
+            search_root,
+            pri_col=eff_pri_col,
+            pw_col=eff_pw_col,
+            index_base=eff_base,
+            sheet_name=eff_sheet,
+        )
+
+    if not resolved_path:
+        return None, {}
+
+    pw_map = load_nvram_pulse_widths(
+        resolved_path,
+        pri_col=eff_pri_col,
+        pw_col=eff_pw_col,
+        index_base=eff_base,
+        sheet_name=eff_sheet,
+    )
+    return resolved_path, pw_map
+
+
+def load_pulse_width_excel(
+    excel_path: Optional[str],
+    pri_col: Optional[Union[int, str]] = None,
+    pw_col: Optional[Union[int, str]] = None,
+    index_base: int = 0,
+    sheet_name: Optional[Union[int, str]] = None,
+) -> Dict[str, float]:
+    """Backward-compatible wrapper around load_nvram_pulse_widths."""
+    return load_nvram_pulse_widths(
+        excel_path, pri_col=pri_col, pw_col=pw_col, index_base=index_base, sheet_name=sheet_name
+    )
+
+
+def lookup_pulse_width_excel(pw_map: Optional[Dict[str, float]], pri_name: str) -> Optional[float]:
+    """Backward-compatible wrapper around lookup_nvram_pulse_width."""
+    return lookup_nvram_pulse_width(pw_map, pri_name)
+
+
+def auto_discover_pulse_width_excel(
+    search_root: str,
+    pri_col: Optional[Union[int, str]] = None,
+    pw_col: Optional[Union[int, str]] = None,
+    index_base: int = 0,
+    sheet_name: Optional[Union[int, str]] = None,
+) -> Optional[str]:
+    """Backward-compatible wrapper around auto_discover_nvram_file."""
+    return auto_discover_nvram_file(
+        search_root, pri_col=pri_col, pw_col=pw_col, index_base=index_base, sheet_name=sheet_name
+    )
 
 
 def resolve_pri_pulse_width_consensus(

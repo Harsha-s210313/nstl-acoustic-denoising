@@ -4,7 +4,7 @@ Single source of truth for all parameters, hyperparameters, and relative file pa
 """
 
 from dataclasses import dataclass, field
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Union
 
 
 @dataclass
@@ -60,8 +60,13 @@ class Config:
     CORRELATION_PEAK_THRESHOLD: float = 1e13  # Minimum correlation peak power to consider signal present (>= 10^13)
     COHERENT_ARRIVAL_MIN_FRAC: float = 0.35  # Rescue at most 1 strong earlier direct arrival >= 35% of peak & >= 6x floor
     CANDIDATE_PULSE_WIDTHS: List[float] = field(default_factory=lambda: [28e-3, 56e-3, 113e-3])
-    PULSE_WIDTH_EXCEL_PATH: Optional[str] = None  # Two-column Excel/CSV sheet (PRI Name, Pulse Width) with header row
-    FIXED_PULSE_WIDTH_MS: Optional[float] = 28  # Optional explicit override (28.0, 56.0, or 113.0)
+    NVRAM_FILE: Optional[str] = None  # Path to NVRAM Excel/CSV/TXT/DAT/JSON file containing PRI & pulse width columns
+    NVRAM_PRI_COLUMN: Optional[Union[int, str]] = None  # Dynamic PRI column: header name ("PRI No"), Excel letter ("A"), or index (0)
+    NVRAM_PW_COLUMN: Optional[Union[int, str]] = None  # Dynamic Pulse Width column: header name ("Pulse Width"), Excel letter ("D"), or index (3)
+    NVRAM_COLUMN_INDEX_BASE: int = 0  # 0 for 0-based numeric indices (0, 1, ...) or 1 for 1-based column numbers (1, 2, ...)
+    NVRAM_SHEET_NAME: Optional[Union[int, str]] = None  # Optional Excel sheet name or 0-based sheet index (None = auto-select)
+    PULSE_WIDTH_EXCEL_PATH: Optional[str] = None  # Alias for NVRAM_FILE (backward compatibility)
+    FIXED_PULSE_WIDTH_MS: Optional[float] = 28  # Fallback explicit override (28.0, 56.0, or 113.0) when NVRAM does not specify PRI
 
     # --------------------------------------------------------------------------
     # U-Net Architecture Configuration
@@ -146,7 +151,9 @@ class Config:
         if not isinstance(k, int) or k <= 0 or k % 2 == 0:
             raise ValueError(f"UNET_CONFIG['kernel_size'] must be a positive odd integer, got {k}")
 
-        # Splits and Lambda validation
+        # Splits, Lambda, and NVRAM index base validation
+        if self.NVRAM_COLUMN_INDEX_BASE not in (0, 1):
+            raise ValueError(f"NVRAM_COLUMN_INDEX_BASE must be 0 or 1, got {self.NVRAM_COLUMN_INDEX_BASE}")
         if not (0.0 <= self.PRETRAIN_VAL_SPLIT < 1.0):
             raise ValueError(f"PRETRAIN_VAL_SPLIT must be in [0, 1), got {self.PRETRAIN_VAL_SPLIT}")
         if not (0.0 <= self.FINETUNE_NOISE_LAMBDA <= 1.0):
